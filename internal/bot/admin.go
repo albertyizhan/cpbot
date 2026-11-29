@@ -270,6 +270,13 @@ func (b *Bot) jobList(ctx context.Context, uid int64, state panel, page int) err
 	if paused {
 		text = "📤 发布任务 · ⏸ 已暂停"
 	}
+	var archived string
+	if err := b.db.QueryRow(ctx, `SELECT coalesce((SELECT value FROM cpbot.settings WHERE (cluster_id,key)=($1,'jobs_archived')),'0')`, state.cluster).Scan(&archived); err != nil {
+		return err
+	}
+	if archived != "0" {
+		text += "\n已归档的历史巡检 / 汇总：" + archived
+	}
 	counts, err := b.db.Query(ctx, `SELECT state,count(*) FROM cpbot.jobs WHERE cluster_id=$1 GROUP BY state ORDER BY state`, state.cluster)
 	if err != nil {
 		return err
@@ -311,8 +318,20 @@ func (b *Bot) jobList(ctx context.Context, uid int64, state panel, page int) err
 }
 
 func (b *Bot) jobDetail(ctx context.Context, user int64, state panel, id int64) error {
-	var kind, status, detail string
-	err := b.db.QueryRow(ctx, `SELECT kind,state,error FROM cpbot.jobs WHERE (cluster_id,id)=($1,$2)`, state.cluster, id).Scan(&kind, &status, &detail)
+	var kind, status, detail, mode, title, teacherName, reviewStatus string
+	var binding, channel, teacher, review, revision int64
+	var discussion, post, root, current, attempt, target *int64
+	var photo bool
+	err := b.db.QueryRow(ctx, `SELECT j.kind,j.state,j.error,j.binding,b.mode,b.title,b.chat_id,b.discussion,
+		j.teacher,coalesce(t.name,''),j.review,coalesce(r.status,''),j.generation,j.attempt_generation,j.attempt_photo,
+		p.message,p.root,p.generation,j.target_message FROM cpbot.jobs j
+		JOIN cpbot.bindings b ON (b.cluster_id,b.id)=(j.cluster_id,j.binding)
+		LEFT JOIN cpbot.teachers t ON (t.cluster_id,t.id)=(j.cluster_id,j.teacher)
+		LEFT JOIN cpbot.reviews r ON (r.cluster_id,r.id)=(j.cluster_id,j.review)
+		LEFT JOIN cpbot.posts p ON (p.cluster_id,p.binding,p.teacher)=(j.cluster_id,j.binding,j.teacher)
+		WHERE (j.cluster_id,j.id)=($1,$2)`, state.cluster, id).
+		Scan(&kind, &status, &detail, &binding, &mode, &title, &channel, &discussion, &teacher, &teacherName,
+			&review, &reviewStatus, &revision, &attempt, &photo, &post, &root, &current, &target)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return pgstore.UserError("任务不存在。")
 	}
@@ -321,8 +340,88 @@ func (b *Bot) jobDetail(ctx context.Context, user int64, state panel, id int64) 
 	}
 	labels := map[string]string{"post": "创建老师主帖", "comment": "发布评价评论", "feed": "频道直发", "summary": "更新总评价", "checkpost": "巡检主帖",
 		"check": "巡检评价", "health": "检查权限", "proof": "发布 / 巡检证明图", "commentbuttons": "更新评论按钮", "redactpost": "清除老师主帖",
-		"redact": "清除评价正文", "redactproof": "清除证明图"}
+		"redact": "清除评价正文", "redactproof": "清除证明图", "withdraw": "撤下评价正文", "withdrawproof": "撤下证明图"}
 	text := fmt.Sprintf("📤 任务 #%d · %s\n%s\n%s", id, labels[kind], jobStates[status], detail)
+	destination := channel
+	if discussion != nil {
+		switch kind {
+		case "comment", "check", "commentbuttons", "proof", "redact", "redactproof", "withdraw", "withdrawproof":
+			destination = *discussion
+		}
+	}
+	generation := int64(1)
+	if mode == "thread" && current != nil {
+		generation = *current
+	}
+	if attempt != nil {
+		generation = *attempt
+	} else if mode == "thread" && (kind == "post" || kind == "comment") {
+		generation = revision
+	}
+	if kind == "redact" || kind == "redactproof" || kind == "withdraw" || kind == "withdrawproof" || kind == "commentbuttons" || kind == "redactpost" {
+		generation = revision
+	}
+	text += fmt.Sprintf("\n\n绑定 #%d · %s · %s\n频道 / 群：%d\n本次请求目标：%d", binding, modes[mode], title, channel, destination)
+	if discussion != nil {
+		text += fmt.Sprintf("\n关联讨论组：%d", *discussion)
+	}
+	if teacher != 0 {
+		text += fmt.Sprintf("\n老师：%s · #%d", teacherName, teacher)
+	}
+	if review != 0 {
+		text += fmt.Sprintf("\n车评：#%d · %s", review, reviewStatus)
+	}
+	text += fmt.Sprintf("\n任务版本：%d\n发送代：%d", revision, generation)
+	if attempt == nil {
+		text += "（尚无尝试记录，按任务推定）"
+	}
+	if photo {
+		text += "\n发送格式：图片和说明"
+	}
+	if current != nil {
+		text += fmt.Sprintf("\n当前主帖代：%d", *current)
+		if generation != *current {
+			text += "\n⚠️ 此任务属于历史代，请核对原讨论串。"
+		}
+	}
+	location := func(label string, chat int64, message *int64) {
+		if message == nil {
+			text += "\n" + label + "：未登记"
+			return
+		}
+		text += fmt.Sprintf("\n%s：%d", label, *message)
+		if link := telegramMessageLink(chat, *message); link != "" {
+			text += "\n" + link
+		}
+	}
+	if kind == "redactpost" && target != nil {
+		location("清理目标主帖", channel, target)
+	}
+	if mode == "thread" {
+		location("当前频道主帖", channel, post)
+		if discussion != nil {
+			location("当前讨论根消息", *discussion, root)
+		}
+	}
+	if review != 0 {
+		for _, table := range []string{"publications", "proof_publications"} {
+			var message, chat int64
+			err := b.db.QueryRow(ctx, `SELECT message,chat_id FROM cpbot.`+table+`
+				WHERE (cluster_id,binding,review,generation)=($1,$2,$3,$4)`, state.cluster, binding, review, generation).Scan(&message, &chat)
+			if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+				return err
+			}
+			label := fmt.Sprintf("第 %d 代正文", generation)
+			if table == "proof_publications" {
+				label = fmt.Sprintf("第 %d 代独立证明图", generation)
+			}
+			if message > 0 {
+				location(label, chat, &message)
+			} else {
+				location(label, destination, nil)
+			}
+		}
+	}
 	var buttons [][]choice
 	if status == "uncertain" {
 		text += "\n请先核对发布目标，确认远端没有收到消息后再重试。"
@@ -331,4 +430,12 @@ func (b *Bot) jobDetail(ctx context.Context, user int64, state panel, id int64) 
 		buttons = append(buttons, []choice{{"重试", fmt.Sprintf("admin.retry:%d", id)}})
 	}
 	return b.show(ctx, user, state, text, append(buttons, []choice{{"返回", "admin.jobs:0"}}))
+}
+
+func telegramMessageLink(chat, message int64) string {
+	id := strconv.FormatInt(chat, 10)
+	if strings.HasPrefix(id, "-100") && len(id) > 4 && message > 0 {
+		return fmt.Sprintf("https://t.me/c/%s/%d", id[4:], message)
+	}
+	return ""
 }

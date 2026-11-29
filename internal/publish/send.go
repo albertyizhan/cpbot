@@ -222,11 +222,8 @@ func (w *Worker) send(ctx context.Context, j job) (delivery, error) {
 	case "post", "checkpost", "summary":
 		return w.sendPost(ctx, j)
 	case "redactpost":
-		if j.post != nil {
-			return delivery{}, w.edit(ctx, j.channel, *j.post, "此老师已删除。历史评价已移入回收站。", emptyKeyboard())
-		}
-		return delivery{}, nil
-	case "redact", "redactproof":
+		return w.redactPost(ctx, j)
+	case "redact", "redactproof", "withdraw", "withdrawproof":
 		return w.redact(ctx, j)
 	case "commentbuttons", "proof", "comment", "check", "feed":
 		return w.sendReview(ctx, j)
@@ -242,15 +239,19 @@ func (w *Worker) sendPost(ctx context.Context, j job) (delivery, error) {
 	var name string
 	var count int64
 	var average *float64
-	err := w.db.QueryRow(ctx, `SELECT t.name,count(r.id),avg((r.data->>'综合')::double precision)
+	var deleted bool
+	err := w.db.QueryRow(ctx, `SELECT t.name,count(r.id),avg((r.data->>'综合')::double precision),t.deleted_at IS NOT NULL
 		FROM cpbot.teachers t LEFT JOIN cpbot.reviews r
 		ON (t.cluster_id,t.id)=(r.cluster_id,r.teacher) AND r.status='accepted'
-		WHERE (t.cluster_id,t.id)=($1,$2) GROUP BY t.name`, j.cid, j.teacher).Scan(&name, &count, &average)
+		WHERE (t.cluster_id,t.id)=($1,$2) GROUP BY t.name,t.deleted_at`, j.cid, j.teacher).Scan(&name, &count, &average, &deleted)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return delivery{}, jobError("老师不存在")
 	}
 	if err != nil {
 		return delivery{}, err
+	}
+	if deleted {
+		return w.redactPost(ctx, j)
 	}
 	score := "暂无"
 	if average != nil {
@@ -445,31 +446,46 @@ func (w *Worker) edit(ctx context.Context, chat, message int64, text string, mar
 
 func (w *Worker) redact(ctx context.Context, j job) (delivery, error) {
 	table := "publications"
-	if j.kind == "redactproof" {
+	if j.kind == "redactproof" || j.kind == "withdrawproof" {
 		table = "proof_publications"
 	}
 	message, chat, err := w.publication(ctx, table, j, j.revision)
 	if err != nil || message == 0 {
 		return delivery{}, err
 	}
-	err = w.api.CallOnce(ctx, "deleteMessage", telegram.Params{"chat_id": chat, "message_id": message}, nil)
-	var remote *telegram.Error
-	if !errors.As(err, &remote) || !strings.Contains(strings.ToLower(remote.Description), "message can't be deleted") {
-		return delivery{}, err
-	}
 	var photo bool
-	if j.kind == "redact" {
+	if table == "publications" {
 		if err := w.db.QueryRow(ctx, `SELECT photo FROM cpbot.publications WHERE (cluster_id,binding,review,generation)=($1,$2,$3,$4)`,
 			j.cid, j.binding, j.review, j.revision).Scan(&photo); err != nil {
 			return delivery{}, err
 		}
 	}
-	if j.kind == "redact" && !photo {
-		err = w.edit(ctx, chat, message, "此评价已删除。", emptyKeyboard())
-	} else {
-		err = w.neutralProof(ctx, chat, message, "此评价已删除。")
+	text, note := "此评价已由管理员撤下。", ""
+	if j.kind == "redact" || j.kind == "redactproof" {
+		err = w.api.CallOnce(ctx, "deleteMessage", telegram.Params{"chat_id": chat, "message_id": message}, nil)
+		var remote *telegram.Error
+		if !errors.As(err, &remote) || !strings.Contains(strings.ToLower(remote.Description), "message can't be deleted") {
+			return delivery{}, err
+		}
+		text, note = "此评价已删除。", "超过 Telegram 删除时限，已清除公开内容"
 	}
-	return delivery{note: "超过 Telegram 删除时限，已清除公开内容"}, err
+	if table == "publications" && !photo {
+		err = w.edit(ctx, chat, message, text, emptyKeyboard())
+	} else {
+		err = w.neutralProof(ctx, chat, message, text)
+	}
+	return delivery{note: note}, err
+}
+
+func (w *Worker) redactPost(ctx context.Context, j job) (delivery, error) {
+	message := j.target
+	if message == nil {
+		message = j.post // Backwards compatibility with pre-upgrade cleanup jobs.
+	}
+	if message != nil {
+		return delivery{}, w.edit(ctx, j.channel, *message, "此老师已删除。历史评价已移入回收站。", emptyKeyboard())
+	}
+	return delivery{}, nil
 }
 
 func (w *Worker) neutralProof(ctx context.Context, chat, message int64, caption string) error {

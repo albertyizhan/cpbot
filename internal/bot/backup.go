@@ -19,6 +19,7 @@ import (
 	"unicode/utf8"
 
 	"cpbot/internal/pgstore"
+	"cpbot/internal/publish"
 	"cpbot/internal/telegram"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -47,6 +48,8 @@ type backupData struct {
 	Target    *backupTarget             `json:"membership_target"`
 	Sources   json.RawMessage           `json:"cluster_member_sources"`
 	Buttons   json.RawMessage           `json:"comment_buttons,omitempty"`
+	Policy    *adminPolicy              `json:"admin_policy,omitempty"`
+	TrashDays *int                      `json:"teacher_trash_days,omitempty"`
 	Bundle    string                    `json:"image_bundle,omitempty"`
 	Files     []string                  `json:"image_files"`
 	Media     map[string][]byte         `json:"media,omitempty"`
@@ -60,7 +63,7 @@ type pendingBackup struct {
 
 func rawJSON(v any) json.RawMessage { raw, _ := json.Marshal(v); return raw }
 
-func (b *Bot) buildBackup(ctx context.Context, cid int64, includeAdmins bool) ([]byte, []byte, error) {
+func (b *Bot) buildBackup(ctx context.Context, cid int64, includeAdmins, forTelegram bool) ([]byte, []byte, error) {
 	data := backupData{Format: "cpbot-data", Version: 1, Created: float64(time.Now().UnixMicro()) / 1e6, SourceBot: b.me.ID, Cluster: cid,
 		Tables: map[string][]backupRecord{"admins": {}}, Sources: json.RawMessage("null")}
 	names := map[string]bool{}
@@ -85,7 +88,6 @@ func (b *Bot) buildBackup(ctx context.Context, cid int64, includeAdmins bool) ([
 				case "jobs":
 					if string(row["attempt_photo"]) != "true" {
 						delete(row, "attempt_photo")
-						delete(row, "attempt_generation")
 					}
 				case "publications":
 					if string(row["photo"]) != "true" {
@@ -133,7 +135,19 @@ func (b *Bot) buildBackup(ctx context.Context, cid int64, includeAdmins bool) ([
 			return err
 		}
 		data.Buttons = rawJSON(layout)
-		return nil
+		var policy, days string
+		if err := tx.QueryRow(ctx, `SELECT
+			coalesce((SELECT value FROM cpbot.settings WHERE (cluster_id,key)=($1,'admin_policy')),'{"mode":"blacklist"}'),
+			coalesce((SELECT value FROM cpbot.settings WHERE (cluster_id,key)=($1,'teacher_trash_days')),'30')`, cid).Scan(&policy, &days); err != nil {
+			return err
+		}
+		data.Policy, data.TrashDays = new(adminPolicy), new(int)
+		parsedDays, err := strconv.Atoi(days)
+		if json.Unmarshal([]byte(policy), data.Policy) != nil || err != nil {
+			return pgstore.UserError("当前管理权限或回收站保留天数无效，请先修正设置。")
+		}
+		*data.TrashDays = parsedDays
+		return validateBackupSettings(&data)
 	})
 	if err != nil {
 		return nil, nil, err
@@ -151,7 +165,7 @@ func (b *Bot) buildBackup(ctx context.Context, cid int64, includeAdmins bool) ([
 	if err != nil {
 		return nil, nil, err
 	}
-	if len(text) > maxBackupJSON {
+	if forTelegram && len(text) > maxBackupJSON {
 		return nil, nil, pgstore.UserError("JSON 数据超过 15 MB，请使用服务器完整备份。")
 	}
 	var images bytes.Buffer
@@ -184,14 +198,14 @@ func (b *Bot) buildBackup(ctx context.Context, cid int64, includeAdmins bool) ([
 		if size == 0 || size > pgstore.MaxProofBytes {
 			return nil, nil, pgstore.UserError("本地证明图为空或超过 10 MB。")
 		}
-		if images.Len() > maxBackupZIP {
+		if forTelegram && images.Len() > maxBackupZIP {
 			return nil, nil, pgstore.UserError("图片 ZIP 超过 19 MB，请使用服务器完整备份。")
 		}
 	}
 	if err := archive.Close(); err != nil {
 		return nil, nil, err
 	}
-	if images.Len() > maxBackupZIP {
+	if forTelegram && images.Len() > maxBackupZIP {
 		return nil, nil, pgstore.UserError("图片 ZIP 超过 19 MB，请使用服务器完整备份。")
 	}
 	return text, images.Bytes(), nil
@@ -218,6 +232,9 @@ func parseBackup(text, images []byte, bot, cid int64) (*backupData, error) {
 	}
 	if data.Target != nil && (data.Target.ID >= 0 || data.Target.Title == "") {
 		return bad("备份中的在群判定目标无效。")
+	}
+	if err := validateBackupSettings(data); err != nil {
+		return nil, err
 	}
 	if _, ok := data.Tables["proof_publications"]; !ok {
 		data.Tables["proof_publications"] = []backupRecord{}
@@ -294,6 +311,27 @@ func parseBackup(text, images []byte, bot, cid int64) (*backupData, error) {
 
 var backupProofName = regexp.MustCompile(`^[a-f0-9]{32}\.jpg$`)
 
+func validateBackupSettings(data *backupData) error {
+	if data.Policy != nil {
+		if data.Policy.Mode != "blacklist" && data.Policy.Mode != "whitelist" {
+			return pgstore.UserError("备份管理权限模式无效。")
+		}
+		for _, list := range [][]int64{data.Policy.Blacklist, data.Policy.Whitelist} {
+			seen := map[int64]bool{}
+			for _, id := range list {
+				if id <= 0 || seen[id] {
+					return pgstore.UserError("备份管理权限名单无效。")
+				}
+				seen[id] = true
+			}
+		}
+	}
+	if data.TrashDays != nil && (*data.TrashDays < 1 || *data.TrashDays > 3650) {
+		return pgstore.UserError("备份回收站保留天数须为 1～3650 的整数。")
+	}
+	return nil
+}
+
 func recordText(row backupRecord, key string) (string, error) {
 	var text string
 	err := json.Unmarshal(row[key], &text)
@@ -321,6 +359,9 @@ func prepareRecord(table string, row backupRecord, cid int64, definitions map[st
 		}
 	}
 	if table == "jobs" {
+		if result["target_message"] == nil {
+			result["target_message"] = rawJSON(nil)
+		}
 		if result["attempt_generation"] == nil {
 			result["attempt_generation"] = rawJSON(nil)
 		}
@@ -425,10 +466,13 @@ func prepareRecord(table string, row backupRecord, cid int64, definitions map[st
 }
 
 func (b *Bot) restoreBackup(ctx context.Context, cid, uid int64, data *backupData, preview bool) error {
+	if err := validateBackupSettings(data); err != nil {
+		return err
+	}
 	var oldText, oldImages []byte
 	if !preview {
 		var err error
-		oldText, oldImages, err = b.buildBackup(ctx, cid, true)
+		oldText, oldImages, err = b.buildBackup(ctx, cid, true, false)
 		if err != nil {
 			return err
 		}
@@ -571,6 +615,16 @@ func (b *Bot) restoreBackup(ctx context.Context, cid, uid int64, data *backupDat
 			}
 		}
 	}
+	if data.Policy != nil {
+		if err := setting(ctx, tx, cid, "admin_policy", string(rawJSON(data.Policy))); err != nil {
+			return err
+		}
+	}
+	if data.TrashDays != nil {
+		if err := setting(ctx, tx, cid, "teacher_trash_days", strconv.Itoa(*data.TrashDays)); err != nil {
+			return err
+		}
+	}
 	if err := releaseUnusedChats(ctx, tx, cid); err != nil {
 		return err
 	}
@@ -584,6 +638,15 @@ func (b *Bot) restoreBackup(ctx context.Context, cid, uid int64, data *backupDat
 		return err
 	}
 	if err := queueButtons(ctx, tx, cid); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM cpbot.settings WHERE (cluster_id,key)=($1,'public_cleanup_v1')`, cid); err != nil {
+		return err
+	}
+	if err := publish.EnqueueCleanup(ctx, tx, cid, 0, 0); err != nil {
+		return err
+	}
+	if err := setting(ctx, tx, cid, "public_cleanup_v1", "1"); err != nil {
 		return err
 	}
 	if preview {
@@ -640,7 +703,8 @@ func verifyBackupRelations(ctx context.Context, tx pgx.Tx, cid int64) error {
 		(b.id IS NULL OR b.mode NOT IN('feed','thread') OR p.generation<=0 OR p.message<=0 OR p.chat_id<>coalesce(b.discussion,b.chat_id))
 		UNION ALL SELECT 1 FROM cpbot.jobs j LEFT JOIN cpbot.bindings b ON (b.cluster_id,b.id)=(j.cluster_id,j.binding)
 		LEFT JOIN cpbot.teachers t ON (t.cluster_id,t.id)=(j.cluster_id,j.teacher) LEFT JOIN cpbot.reviews r ON (r.cluster_id,r.id)=(j.cluster_id,j.review)
-		WHERE j.cluster_id=$1 AND (b.id IS NULL OR j.generation<=0 OR j.kind NOT IN ('post','comment','feed','summary','checkpost','check','health','proof','redact','redactproof','redactpost','commentbuttons')
+		WHERE j.cluster_id=$1 AND (b.id IS NULL OR j.generation<=0 OR j.kind NOT IN ('post','comment','feed','summary','checkpost','check','health','proof','redact','redactproof','redactpost','withdraw','withdrawproof','commentbuttons')
+		OR j.target_message IS NOT NULL AND (j.target_message<=0 OR j.kind<>'redactpost')
 		OR j.kind<>'health' AND t.id IS NULL OR j.review<>0 AND (r.id IS NULL OR r.teacher<>j.teacher))
 		UNION ALL SELECT 1 FROM cpbot.drafts d WHERE d.cluster_id=$1 AND d.data?'老师' AND NOT EXISTS(SELECT 1 FROM cpbot.teachers t
 		WHERE t.cluster_id=$1 AND t.id::text=d.data->>'老师'))`, cid).Scan(&invalid)
@@ -687,7 +751,7 @@ func (b *Bot) writeRecovery(cid int64, text, images []byte) error {
 func (b *Bot) backupAction(ctx context.Context, uid int64, state panel, kind string) (bool, error) {
 	switch kind {
 	case "admin.export":
-		text, images, err := b.buildBackup(ctx, state.cluster, b.admins[uid])
+		text, images, err := b.buildBackup(ctx, state.cluster, b.admins[uid], true)
 		if err != nil {
 			return true, err
 		}

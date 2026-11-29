@@ -10,15 +10,19 @@ import os
 from pathlib import Path
 import signal
 import subprocess
-from threading import Condition, Thread
+from threading import Condition, Thread, Event
 from zoneinfo import ZoneInfo
 import re
+import zipfile
+import time
 
 
 def exercise_runtime(base, source, sql, dsn, image):
     incoming = deque()
     events = []
     files = {}
+    delayed_files = {}
+    rate_limits = deque()
     condition = Condition()
     update_id, message_id = 890001, 1000
     today = datetime.now(ZoneInfo('Asia/Shanghai')).strftime('%Y-%m-%d')
@@ -50,7 +54,12 @@ def exercise_runtime(base, source, sql, dsn, image):
             if self.path == '/file/bot-test/photos/proof.jpg':
                 self.send_bytes(image, 'image/jpeg')
                 return
-            self.send_bytes(files[self.path.rsplit('/', 1)[-1]], 'application/octet-stream')
+            key = self.path.rsplit('/', 1)[-1]
+            if key in delayed_files:
+                started, release = delayed_files[key]
+                started.set()
+                release.wait(20)
+            self.send_bytes(files[key], 'application/octet-stream')
 
         def do_POST(self):
             nonlocal message_id
@@ -74,16 +83,26 @@ def exercise_runtime(base, source, sql, dsn, image):
                 params = json.loads(payload)
             with condition:
                 event = {'method': method, 'params': params}
+                if rate_limits and rate_limits[0][0](method, params):
+                    _, retry_after = rate_limits.popleft()
+                    event['error'] = 429
+                    events.append(event)
+                    condition.notify_all()
+                    with (base / 'bot-runtime-api.jsonl').open('a', encoding='utf-8') as out:
+                        out.write(json.dumps(event, ensure_ascii=False) + '\n')
+                    self.send_response(429)
+                    self.send_header('Content-Type', 'application/json')
+                    self.end_headers()
+                    self.wfile.write(json.dumps({'ok': False, 'error_code': 429, 'parameters': {'retry_after': retry_after}}).encode())
+                    return
                 if method == 'getMe':
                     result = {'id': 99, 'username': 'review_bot', 'first_name': 'cpbot', 'is_bot': True}
                 elif method == 'getUpdates':
+                    while incoming and incoming[0]['update_id'] < params['offset']:
+                        incoming.popleft()
                     if not incoming:
                         condition.wait(0.35)
-                    result = []
-                    while incoming:
-                        value = incoming.popleft()
-                        if value['update_id'] >= params['offset']:
-                            result.append(value)
+                    result = list(incoming)[:params.get('limit', 100)]
                 elif method == 'getChat':
                     cid = params['chat_id']
                     linked = {-1000001: -1000101, -1000101: -1000001, -1000002: -1000102, -1000102: -1000002}
@@ -143,7 +162,7 @@ def exercise_runtime(base, source, sql, dsn, image):
 
     def panel_for(start, text, user=1):
         return wait_for(lambda e: e['method'] in ('sendMessage', 'editMessageText') and e['params'].get('chat_id') == user
-                        and text in e['params'].get('text', ''), start)
+                        and 'error' not in e and text in e['params'].get('text', ''), start)
 
     def callback(data, mid, user=1):
         return submit_update({'callback_query': {'id': f'c{update_id}', 'data': data,
@@ -352,25 +371,263 @@ def exercise_runtime(base, source, sql, dsn, image):
                 ]]
             start, _ = click(jobs, '返回')
             admin = panel_for(start, '管理后台')
+            start, _ = click(admin, '🛠 车评处理')
+            panel_for(start, '发送要处理的车评编号')
+            detail = panel_for(private('2'), '车评 #2')
+            start, _ = click(detail, '更正字段')
+            editor = panel_for(start, '更正车评 #2')
+            start, _ = click(editor, '时间')
+            panel_for(start, '请输入评价日期')
+            panel_for(private('2026-02-30'), '日期格式应为')
+            editor = panel_for(private('2026-11-26'), '更正已保存')
+            start, _ = click(editor, '人照')
+            scores = panel_for(start, '评分')
+            panel_for(private('11'), '请使用 1～10')
+            start, _ = click(scores, '10')
+            editor = panel_for(start, '更正已保存')
+            assert sql('runtime', "SELECT data->>'人照',data->>'综合',data->>'时间',author,anonymous,teacher FROM cpbot.reviews WHERE (cluster_id,id)=(1,2)") == '10|7.5|2026-11-26|1|1|1'
+            start, _ = click(editor, '过程')
+            panel_for(start, '请发送过程文字')
+            panel_for(private('超' * 1601), '过程需要 1～1600 字')
+            panel_for(private('长' * 1000), '完整图片说明最多 1024 字')
+            editor = panel_for(private('按钮更正的过程'), '更正已保存')
+            panel_for(private('{"老师":2}'), '包含不可修改的字段')
+            panel_for(private('{"人照":11}'), '分数需要 1～10')
+            panel_for(private('{"作者":2,"匿名":false}'), '包含不可修改的字段')
+            start, _ = click(editor, '批量更正（JSON）')
+            panel_for(start, '发送要更正的日期')
+            start = private('{"过程":"管理员更正后的过程"}')
+            detail = panel_for(start, '更正已保存')
+            for delivery in (public, feed):
+                target = delivery['params']['chat_id'], delivery['result']['message_id']
+                corrected = wait_for(lambda e: e['method'] == 'editMessageCaption' and
+                                     (e['params']['chat_id'], e['params']['message_id']) == target and
+                                     '管理员更正后的过程' in e['params']['caption'], start)
+                assert '管理员更正后的过程' in corrected['params']['caption']
+            start, _ = click(detail, '撤下车评')
+            confirm = panel_for(start, '撤下后车评不再计分')
+            start, _ = click(confirm, '确认撤下')
+            detail = panel_for(start, '车评已撤下')
+            for delivery in (public, feed):
+                target = delivery['params']['chat_id'], delivery['result']['message_id']
+                removed = wait_for(lambda e: e['method'] == 'editMessageMedia' and
+                                   (e['params']['chat_id'], e['params']['message_id']) == target, start)
+                assert removed['params']['media']['caption'] == '此评价已由管理员撤下。'
+                assert removed['params']['reply_markup'] == {'inline_keyboard': []}
+            start, _ = click(detail, '返回')
+            admin = panel_for(start, '管理后台')
+            # Retry only the outbound request while keeping this user's order.
+            with condition:
+                rate_limits.append((lambda method, p: method == 'sendMessage' and p.get('chat_id') == 720, 6))
+            slow = private('/start', user=720)
+            limited = wait_for(lambda e: e.get('error') == 429, slow)
+            first_id = update_id - 1
+            private('/cancel', user=720)
+            fast = private('/start', user=721)
+            began = time.monotonic()
+            panel_for(fast, '车评主菜单', user=721)
+            assert time.monotonic() - began < 4
+            assert not any(e['method'] == 'sendMessage' and e['params'].get('chat_id') == 720 and 'error' not in e for e in events[slow:])
+            sql('runtime', "INSERT INTO cpbot.jobs(cluster_id,kind,binding,teacher,generation) VALUES(1,'summary',1,1,909090909)")
+            wait_for(lambda e: e['method'] == 'editMessageText' and e['params'].get('chat_id') == -1000001, slow)
+            assert int(sql('runtime', "SELECT value FROM cpbot.settings WHERE (cluster_id,key)=(1,'offset')")) == first_id
+            with condition:
+                assert condition.wait_for(lambda: len([e for e in events[slow:] if e['method'] == 'sendMessage' and e['params'].get('chat_id') == 720 and 'error' not in e]) == 2, timeout=12)
+            successes = [e for e in events[slow:] if e['method'] == 'sendMessage' and e['params'].get('chat_id') == 720 and 'error' not in e]
+            assert limited['params'] == successes[0]['params']
+            assert successes[0]['params'] != successes[1]['params']
+
+            # Persist a text attempt at an older generation and non-default settings.
+            expected_policy = {'mode': 'whitelist', 'blacklist': [710], 'whitelist': [710, 555]}
+            sql('runtime', "INSERT INTO cpbot.settings(cluster_id,key,value) VALUES "
+                "(1,'admin_policy','" + json.dumps(expected_policy) + "'),(1,'teacher_trash_days','0073'),"
+                "(2,'teacher_trash_days','111') ON CONFLICT(cluster_id,key) DO UPDATE SET value=excluded.value; "
+                "INSERT INTO cpbot.jobs(cluster_id,kind,binding,teacher,review,generation,state,attempt_generation) "
+                "VALUES(1,'check',1,1,1,20261129,'uncertain',7)")
+            start, _ = click(admin, '📤 发布任务')
+            jobs = panel_for(start, '发布任务')
+            historical_id = int(sql('runtime', "SELECT id FROM cpbot.jobs WHERE (cluster_id,kind,generation)=(1,'check',20261129)"))
+            label = next(button['text'] for row in jobs['params']['reply_markup']['inline_keyboard'] for button in row if button['text'].startswith(f'#{historical_id} '))
+            start, _ = click(jobs, label)
+            history_job = panel_for(start, f'任务 #{historical_id}')
+            assert '发送代：7' in history_job['params']['text'] and '属于历史代' in history_job['params']['text']
+            assert '当前讨论根消息：30' in history_job['params']['text'] and 'https://t.me/c/0101/30' in history_job['params']['text']
+            assert '第 7 代正文：未登记' in history_job['params']['text']
+            start, _ = click(history_job, '返回')
+            jobs = panel_for(start, '发布任务')
+            sql('runtime', f"UPDATE cpbot.jobs SET attempt_generation=1 WHERE (cluster_id,id)=(1,{historical_id})")
+            start, _ = click(jobs, label)
+            known_job = panel_for(start, f'任务 #{historical_id}')
+            assert '第 1 代正文：31' in known_job['params']['text'] and 'https://t.me/c/0101/31' in known_job['params']['text']
+            sql('runtime', f"UPDATE cpbot.jobs SET attempt_generation=7 WHERE (cluster_id,id)=(1,{historical_id})")
+            start, _ = click(known_job, '返回')
+            jobs = panel_for(start, '发布任务')
+            start, _ = click(jobs, '返回')
+            admin = panel_for(start, '管理后台')
             start, _ = click(admin, '💾 导出数据备份')
             admin = panel_for(start, '备份文件已发送')
             docs = [bytes.fromhex(e['params']['document']) for e in events[start:] if e['method'] == 'sendDocument']
             assert len(docs) == 2
-            assert sum(row.get('photo', False) for row in json.loads(docs[0])['tables']['publications']) == 2
+            exported = json.loads(docs[0])
+            assert sum(row.get('photo', False) for row in exported['tables']['publications']) == 2
+            assert exported['admin_policy'] == expected_policy
+            assert exported['teacher_trash_days'] == 73
+            text_attempt = next(row for row in exported['tables']['jobs'] if row['generation'] == 20261129)
+            assert text_attempt['attempt_generation'] == 7 and not text_attempt.get('attempt_photo', False)
             (base/'export.json').write_bytes(docs[0])
             (base/'export.zip').write_bytes(docs[1])
             files.update({'roundtrip.json': docs[0], 'roundtrip.zip': docs[1]})
+            sql('runtime', "UPDATE cpbot.settings SET value='9' WHERE (cluster_id,key)=(1,'teacher_trash_days'); "
+                "UPDATE cpbot.settings SET value='{\"mode\":\"blacklist\",\"blacklist\":[],\"whitelist\":[]}' "
+                "WHERE (cluster_id,key)=(1,'admin_policy')")
             start, _ = click(admin, '📥 导入数据备份')
             panel_for(start, '发送同一批')
-            panel_for(private(document={'file_id':'roundtrip.zip','file_name':'roundtrip.zip','file_size':len(docs[1])}), '已收到图片 ZIP')
+            files['slow.zip'] = docs[1]
+            began_download, release_download = Event(), Event()
+            delayed_files['slow.zip'] = (began_download, release_download)
+            start = private(document={'file_id':'slow.zip','file_name':'slow.zip','file_size':len(docs[1])})
+            assert began_download.wait(10)
+            panel_for(private('/start', user=722), '车评主菜单', user=722)
+            release_download.set()
+            panel_for(start, '已收到图片 ZIP')
+            for index, (field, value, error) in enumerate((
+                ('admin_policy', {'mode': 'unknown'}, '管理权限模式无效'),
+                ('admin_policy', {'mode': 'blacklist', 'blacklist': [710, 710]}, '管理权限名单无效'),
+                ('admin_policy', {'mode': 'whitelist', 'whitelist': [-1]}, '管理权限名单无效'),
+                ('teacher_trash_days', 0, '保留天数须为'),
+                ('teacher_trash_days', 3651, '保留天数须为'),
+            )):
+                invalid = {**exported, field: value}
+                key = f'invalid-{index}.json'
+                files[key] = json.dumps(invalid).encode()
+                (base/key).write_bytes(files[key])
+                panel_for(private(document={'file_id': key, 'file_name': key, 'file_size': len(files[key])}), error)
+                assert sql('runtime', "SELECT value FROM cpbot.settings WHERE (cluster_id,key)=(1,'teacher_trash_days')") == '9'
+                assert sql('runtime', 'SELECT count(*) FROM cpbot.bindings WHERE cluster_id=1 AND active=1') == '3'
             restored = panel_for(private(document={'file_id':'roundtrip.json','file_name':'roundtrip.json','file_size':len(docs[0])}), '备份校验通过')
             assert sql('runtime', 'SELECT count(*) FROM cpbot.bindings WHERE cluster_id=1 AND active=1') == '3'
+            # Two real local files individually fit the photo cap while the
+            # complete protection ZIP exceeds Telegram's document allowance.
+            heavy_names = ['d' * 32 + '.jpg', 'e' * 32 + '.jpg']
+            for name in heavy_names:
+                (Path(source).parent/'proofs'/name).write_bytes(image + b'\0' * ((10 << 20) - len(image)))
+            sql('runtime', "UPDATE cpbot.reviews SET data=jsonb_set(data,'{出击证明}',to_jsonb(CASE WHEN id=1 THEN '" + heavy_names[0] + "' ELSE '" + heavy_names[1] + "' END)) WHERE cluster_id=1 AND data?'出击证明'")
+            owner_admin = panel_for(private('/admin', user=711), '管理后台', user=711)
+            start, _ = click(owner_admin, '💾 导出数据备份', user=711)
+            panel_for(start, '图片 ZIP 超过 19 MB', user=711)
+            # Existing data exceeds Telegram's JSON cap, but local protection
+            # must still be complete before an otherwise valid import commits.
+            sql('runtime', "INSERT INTO cpbot.audit(cluster_id,actor,action,detail,created) "
+                "SELECT 1,1,'large-recovery',repeat('x',1024*1024),extract(epoch FROM now()) FROM generate_series(1,16)")
+            owner_admin = panel_for(private('/admin', user=711), '管理后台', user=711)
+            start, _ = click(owner_admin, '💾 导出数据备份', user=711)
+            panel_for(start, 'JSON 数据超过 15 MB', user=711)
+            blocker = Path(source).parent/'recovery'
+            blocker.write_text('isolated recovery write failure', encoding='utf-8')
             start, _ = click(restored, '确认覆盖并恢复')
-            panel_for(start, '备份已恢复')
+            panel_for(start, '无法保存恢复前的图片备份')
+            assert sql('runtime', "SELECT count(*) FROM cpbot.audit WHERE action='large-recovery'") == '16'
+            assert sql('runtime', 'SELECT count(*) FROM cpbot.bindings WHERE cluster_id=1 AND active=1') == '3'
+            blocker.unlink()
+            start, _ = click(restored, '确认覆盖并恢复')
+            admin = panel_for(start, '备份已恢复')
             assert sql('runtime', 'SELECT count(*) FROM cpbot.bindings WHERE cluster_id=1 AND active=1') == '0'
             assert sql('runtime', 'SELECT count(*) FROM cpbot.bindings WHERE cluster_id=2 AND active=1') == '1'
             assert sql('runtime', 'SELECT count(*) FROM cpbot.publications WHERE cluster_id=1 AND photo') == '2'
-            assert len(list((Path(source).parent/'recovery').glob('before-import-*.json'))) == 1
+            assert sql('runtime', "SELECT count(*) FROM cpbot.jobs WHERE cluster_id=1 AND kind='withdraw' AND state='pending'") == '2'
+            recovery_files = list((Path(source).parent/'recovery').glob('before-import-*.json'))
+            assert len(recovery_files) == 1 and recovery_files[0].stat().st_size > 15 << 20
+            with zipfile.ZipFile(recovery_files[0].with_suffix('.zip')) as local_images:
+                assert local_images.fp.seek(0, 2) > 19 << 20
+                assert all(local_images.getinfo(name).file_size == 10 << 20 for name in heavy_names)
+            previous = json.loads(recovery_files[0].read_text())
+            assert sum(row['action'] == 'large-recovery' for row in previous['tables']['audit']) == 16
+            assert json.loads(sql('runtime', "SELECT value FROM cpbot.settings WHERE (cluster_id,key)=(1,'admin_policy')")) == expected_policy
+            assert sql('runtime', "SELECT cluster_id,value FROM cpbot.settings WHERE key='teacher_trash_days' ORDER BY cluster_id") == '1|73\n2|111'
+            assert sql('runtime', "SELECT attempt_generation,attempt_photo FROM cpbot.jobs WHERE (cluster_id,kind,generation)=(1,'check',20261129)") == '7|f'
+            panel_for(private('/admin', user=555), '当前没有可管理的集群', user=555)
+
+            # Old JSON has no new settings or cleanup target column. Preserve current values.
+            legacy = {k: v for k, v in exported.items() if k not in ('admin_policy', 'teacher_trash_days')}
+            for row in legacy['tables']['jobs']:
+                row.pop('target_message', None)
+            files['legacy.json'] = json.dumps(legacy).encode()
+            (base/'legacy.json').write_bytes(files['legacy.json'])
+            sql('runtime', "UPDATE cpbot.settings SET value='19' WHERE (cluster_id,key)=(1,'teacher_trash_days')")
+            start, _ = click(admin, '📥 导入数据备份')
+            panel_for(start, '发送同一批')
+            panel_for(private(document={'file_id':'roundtrip.zip','file_name':'roundtrip.zip','file_size':len(docs[1])}), '已收到图片 ZIP')
+            restored = panel_for(private(document={'file_id':'legacy.json','file_name':'legacy.json','file_size':len(files['legacy.json'])}), '备份校验通过')
+            start, _ = click(restored, '确认覆盖并恢复')
+            admin = panel_for(start, '备份已恢复')
+            assert sql('runtime', "SELECT value FROM cpbot.settings WHERE (cluster_id,key)=(1,'teacher_trash_days')") == '19'
+            assert json.loads(sql('runtime', "SELECT value FROM cpbot.settings WHERE (cluster_id,key)=(1,'admin_policy')")) == expected_policy
+            assert len(list((Path(source).parent/'recovery').glob('before-import-*.json'))) == 2
+
+            # Delete a teacher while a feed photo result is unknown. Purge is
+            # denied both before confirmation and before the new cleanup runs.
+            teacher_id = int(sql('runtime', "SELECT id FROM cpbot.teachers WHERE cluster_id=1 AND name='新增乙'"))
+            feed_id = int(sql('runtime', "SELECT id FROM cpbot.bindings WHERE cluster_id=1 AND mode='feed'"))
+            sql('runtime', "INSERT INTO cpbot.reviews(cluster_id,author,identity,teacher,data,anonymous,status,created,submission) "
+                f"SELECT 1,author,identity,{teacher_id},data || jsonb_build_object('老师',{teacher_id}),anonymous,'accepted',created,'late-trash' "
+                "FROM cpbot.reviews WHERE (cluster_id,id)=(1,1)")
+            late_review = int(sql('runtime', "SELECT id FROM cpbot.reviews WHERE cluster_id=1 AND submission='late-trash'"))
+            sql('runtime', "INSERT INTO cpbot.jobs(cluster_id,kind,binding,teacher,review,generation,state,attempt_generation,attempt_photo) "
+                f"VALUES(1,'feed',{feed_id},{teacher_id},{late_review},1,'uncertain',1,true)")
+            late_job = int(sql('runtime', f"SELECT id FROM cpbot.jobs WHERE (cluster_id,teacher,kind)=(1,{teacher_id},'feed')"))
+            start, _ = click(admin, '👩‍🏫 老师列表')
+            roster = panel_for(start, '老师列表')
+            start, _ = click(roster, new_teacher)
+            detail = panel_for(start, f'#{teacher_id}')
+            start, _ = click(detail, '删除老师')
+            confirm = panel_for(start, '确定删除老师')
+            start, _ = click(confirm, '确认')
+            trash = panel_for(start, '老师回收站')
+            start, _ = click(trash, new_teacher)
+            detail = panel_for(start, f'#{teacher_id}')
+            start, _ = click(detail, '彻底删除')
+            purge = panel_for(start, '确定彻底删除')
+            start, _ = click(purge, '确认')
+            panel_for(start, '公开内容仍在清除或待核对')
+            # Open the real task detail using a current panel's callback token.
+            start, _ = click(purge, '取消')
+            detail = panel_for(start, f'#{teacher_id}')
+            start, _ = click(detail, '返回回收站')
+            trash = panel_for(start, '老师回收站')
+            start, _ = click(trash, '返回管理后台')
+            admin = panel_for(start, '管理后台')
+            start, _ = click(admin, '📤 发布任务')
+            jobs = panel_for(start, '发布任务')
+            label = next(button['text'] for row in jobs['params']['reply_markup']['inline_keyboard']
+                         for button in row if button['text'].startswith(f'#{late_job} '))
+            start, _ = click(jobs, label)
+            job = panel_for(start, f'任务 #{late_job}')
+            job_text = job['params']['text']
+            assert f'绑定 #{feed_id} · 车评直发' in job_text and '本次请求目标：-1004001' in job_text
+            assert f'老师：新增乙 · #{teacher_id}' in job_text and f'车评：#{late_review} · trashed' in job_text
+            assert '发送代：1' in job_text and '发送格式：图片和说明' in job_text and '第 1 代正文：未登记' in job_text
+            start, _ = click(job, '已发送，登记消息 ID')
+            panel_for(start, '数字 message_id')
+            jobs = panel_for(private('7999'), '发布任务')
+            assert sql('runtime', f"SELECT state FROM cpbot.jobs WHERE (cluster_id,teacher,kind)=(1,{teacher_id},'redact')") == 'pending'
+            start, _ = click(jobs, '返回')
+            admin = panel_for(start, '管理后台')
+            start, _ = click(admin, '🗑 老师回收站')
+            trash = panel_for(start, '老师回收站')
+            start, _ = click(trash, new_teacher)
+            detail = panel_for(start, f'#{teacher_id}')
+            start, _ = click(detail, '彻底删除')
+            purge = panel_for(start, '确定彻底删除')
+            start, _ = click(purge, '确认')
+            panel_for(start, '公开内容仍在清除或待核对')
+            sql('runtime', "UPDATE cpbot.bindings SET active=1 WHERE cluster_id=1; "
+                "UPDATE cpbot.settings SET value='0' WHERE (cluster_id,key)=(1,'publishing_paused')")
+            wait_for(lambda e: e['method'] == 'deleteMessage' and e['params']['message_id'] == 7999, start)
+            # Wait for the loop to commit delivery before confirming purge.
+            wait_for(lambda e: e['method'] == 'getUpdates' and e['params']['offset'] == update_id, len(events)-1)
+            start, _ = click(purge, '确认')
+            panel_for(start, '老师回收站')
+            assert sql('runtime', f'SELECT count(*) FROM cpbot.teachers WHERE (cluster_id,id)=(1,{teacher_id})') == '0'
 
             landing = panel_for(private('/start'), '车评主菜单')
             start, _ = click(landing, '👑 Superadmin 后台')
@@ -384,6 +641,30 @@ def exercise_runtime(base, source, sql, dsn, image):
             panel_for(private(code, user=777), '管理群管理员',user=777)
             panel_for(private('-1005001',user=777), '管理群已绑定',user=777)
             assert sql('runtime', 'SELECT cluster_id FROM cpbot.cluster_management_groups WHERE chat_id=-1005001') == '9'
+            # Leave an early update waiting, complete a later group response,
+            # then restart against the unacknowledged batch retained by Bot API.
+            with condition:
+                rate_limits.append((lambda method, p: method == 'sendMessage' and p.get('chat_id') == 730, 60))
+            slow = private('/start', user=730)
+            wait_for(lambda e: e.get('error') == 429 and e['params'].get('chat_id') == 730, slow)
+            early_id = update_id - 1
+            start = submit_update({'message': {'chat': {'type': 'supergroup', 'id': -1003001},
+                'message_id': 909, 'from': {'id': 1}, 'date': 1760000200, 'text': '@customer'}})
+            completed_id = update_id - 1
+            wait_for(lambda e: e['method'] == 'sendMessage' and e['params'].get('chat_id') == -1003001, start)
+            deadline = time.monotonic() + 5
+            while completed_id not in json.loads(sql('runtime', "SELECT value FROM cpbot.settings WHERE (cluster_id,key)=(1,'poll_completed')")):
+                assert time.monotonic() < deadline
+                time.sleep(.05)
+            assert int(sql('runtime', "SELECT value FROM cpbot.settings WHERE (cluster_id,key)=(1,'offset')")) == early_id
+            process.send_signal(signal.SIGTERM)
+            assert process.wait(timeout=8) == 0
+            restarted = len(events)
+            process = subprocess.Popen(cmd, env=env, stdout=log, stderr=subprocess.STDOUT)
+            panel_for(restarted, '车评主菜单', user=730)
+            wait_for(lambda e: e['method'] == 'getUpdates' and e['params']['offset'] == update_id, restarted)
+            assert not any(e['method'] == 'sendMessage' and e['params'].get('chat_id') == -1003001 for e in events[restarted:])
+            assert sql('runtime', "SELECT value FROM cpbot.settings WHERE (cluster_id,key)=(1,'poll_completed')") == '[]'
             return ['running_go_bot_with_persisted_offset', 'member_denied_for_deep_link', 'legacy_review_link',
                     'form_photo_and_score_validation', 'stale_submit_button', 'single_photo_caption_in_thread_and_feed',
                     'saved_username_with_empty_identity', 'observed_username_takes_precedence',
@@ -392,7 +673,16 @@ def exercise_runtime(base, source, sql, dsn, image):
                     'group_lookup_tag_deep_link_and_cluster_isolation',
                     'pause_queue_and_bulk_teacher_identity', 'admin_registers_username_without_rebinding',
                     'default_buttons_on_thread_and_feed_photo_and_text', 'button_config_edits_existing_thread_and_feed_posts',
-                    'backup_and_restore_preserve_photo_format', 'register_new_cluster']
+                    'review_correction_via_admin_menu', 'withdrawal_via_admin_menu_clears_thread_and_feed',
+                    'backup_and_restore_preserve_photo_format', 'backup_preserves_admin_policy_and_trash_days',
+                    'backup_preserves_text_attempt_generation', 'invalid_backup_settings_do_not_mutate_data',
+                    'legacy_backup_preserves_current_settings', 'restore_rechecks_completed_cleanup', 'backup_lists_do_not_grant_telegram_admin',
+                    'late_send_confirmation_after_teacher_deletion_via_admin', 'purge_waits_for_uncertain_and_cleanup',
+                    'register_new_cluster', 'button_review_correction_and_validation',
+                    'long_429_does_not_block_other_users_or_publisher', 'same_user_updates_remain_ordered',
+                    'single_api_request_retry_preserves_payload', 'slow_download_does_not_block_other_users',
+                    'oversize_local_recovery_backup_and_write_failure', 'task_details_identify_history_and_photo_target',
+                    'restart_skips_later_completed_updates']
         finally:
             if process.poll() is None:
                 process.send_signal(signal.SIGTERM)

@@ -42,8 +42,10 @@ def exercise(base, source, command, sql, dsn):
                 output.write(json.dumps(value, ensure_ascii=False) + '\n')
             self.send_response(status if expected == method else 500)
             self.send_header('Content-Type', 'application/json')
+            if isinstance(reply, str) and status == 429:
+                self.send_header('Retry-After', '11')
             self.end_headers()
-            self.wfile.write(json.dumps(reply).encode())
+            self.wfile.write(reply.encode() if isinstance(reply, str) else json.dumps(reply).encode())
 
         def log_message(self, *_):
             pass
@@ -78,6 +80,11 @@ def exercise(base, source, command, sql, dsn):
         return sql('publish', query)
 
     try:
+        # Upgrade the common installed schema: photos already exist, cleanup
+        # target metadata does not. Re-running startup remains safe.
+        q('ALTER TABLE cpbot.jobs DROP COLUMN target_message')
+        drive({'operation': 'upgrade'}, {'operation': 'upgrade'})
+        assert q("SELECT count(*) FROM information_schema.columns WHERE table_schema='cpbot' AND table_name='jobs' AND column_name='target_message'") == '1'
         proof_id = int(q("SELECT id FROM cpbot.jobs WHERE cluster_id=1 AND kind='proof'"))
         q("UPDATE cpbot.jobs SET state='done' WHERE kind='summary'")
         q("UPDATE cpbot.jobs SET state='sending' WHERE cluster_id=1 AND kind='proof'")
@@ -174,11 +181,156 @@ def exercise(base, source, command, sql, dsn):
         assert q("SELECT count(*) FROM cpbot.publications WHERE (cluster_id,review)=(1,2)") == '0'
         assert q("SELECT count(*) FROM cpbot.jobs WHERE (cluster_id,review,kind)=(1,2,'proof')") == '0'
 
+        # Recover an installation that already contains withdrawn historical copies.
+        # Keep the overlong review blocked and its summary out of these cleanup steps.
+        q("UPDATE cpbot.jobs SET state='done' WHERE state='pending'; "
+          "UPDATE cpbot.bindings SET active=0 WHERE cluster_id=1")
+        drive({'operation': 'recover'}, {'operation': 'recover'}, timed('tick', 100))
+        assert q("SELECT kind,generation FROM cpbot.jobs WHERE cluster_id=1 AND kind IN ('withdraw','withdrawproof') ORDER BY kind,binding,generation") == (
+            'withdraw|1\nwithdraw|2\nwithdraw|1\nwithdrawproof|1')
+        assert q("SELECT count(*) FROM cpbot.jobs WHERE cluster_id=1 AND kind IN ('withdraw','withdrawproof') AND state='pending'") == '4'
+        q("UPDATE cpbot.bindings SET active=1 WHERE cluster_id=1")
+        formats = q("SELECT j.kind,coalesce(p.photo,false) FROM cpbot.jobs j LEFT JOIN cpbot.publications p "
+                    "ON (p.cluster_id,p.binding,p.review,p.generation)=(j.cluster_id,j.binding,j.review,j.generation) "
+                    "WHERE j.cluster_id=1 AND j.kind IN ('withdraw','withdrawproof') ORDER BY j.id")
+        withdrawal_edits = [success('editMessageMedia' if row.endswith('|t') or row.startswith('withdrawproof|') else 'editMessageText', True)
+                            for row in formats.splitlines()]
+        _, calls = drive(*(timed('tick', offset) for offset in (110, 114, 118, 122)), expected=withdrawal_edits)
+        assert {(c['params']['chat_id'], c['params']['message_id']) for c in calls} == {
+            (-1000101, 31), (-1000101, 104), (-1004001, 78), (-1000101, 77),
+        }
+        assert all((c['params'].get('text') or c['params'].get('media', {}).get('caption')) == '此评价已由管理员撤下。' for c in calls)
+        drive({'operation': 'recover'}, timed('tick', 126))
+        assert q("SELECT count(*) FROM cpbot.jobs WHERE kind IN ('withdraw','withdrawproof') AND state<>'done'") == '0'
+
+        # A text send belongs to generation 1 even after the post has rebuilt to 2.
+        q("INSERT INTO cpbot.jobs(cluster_id,kind,binding,teacher,review,generation,state,attempt_generation) "
+          "VALUES(1,'check',1,1,1,20261128,'uncertain',1)")
+        old_text = int(q("SELECT id FROM cpbot.jobs WHERE (cluster_id,kind,generation)=(1,'check',20261128)"))
+        _, calls = drive({'operation': 'confirm', 'cluster': 1, 'job': old_text, 'remote_id': 131}, timed('tick', 130),
+                         expected=[failure('editMessageText', 400, 'Bad Request: message to edit not found')])
+        assert calls[0]['params']['message_id'] == 131
+        assert q('SELECT generation FROM cpbot.posts WHERE cluster_id=1') == '2'
+        assert q("SELECT state FROM cpbot.jobs WHERE (cluster_id,kind,binding,generation)=(1,'withdraw',1,1)") == 'done'
+
+        # Feed sendPhoto was successful remotely before withdrawal but had no location.
+        q("DELETE FROM cpbot.publications WHERE (cluster_id,binding,review)=(1,100,1); "
+          "INSERT INTO cpbot.jobs(cluster_id,kind,binding,teacher,review,generation,state,attempt_generation,attempt_photo) "
+          "VALUES(1,'feed',100,1,1,20261128,'uncertain',1,true)")
+        late_photo = int(q("SELECT id FROM cpbot.jobs WHERE (cluster_id,kind,generation)=(1,'feed',20261128)"))
+        _, calls = drive({'operation': 'confirm', 'cluster': 1, 'job': late_photo, 'remote_id': 132}, timed('tick', 134),
+                         expected=[success('editMessageMedia', True)])
+        assert calls[0]['params']['message_id'] == 132
+        assert q("SELECT photo FROM cpbot.publications WHERE (cluster_id,binding,review)=(1,100,1)") == 't'
+        # Confirmation of a timed-out cleanup edit must finish without requeueing itself.
+        q("UPDATE cpbot.jobs SET state='uncertain' WHERE (cluster_id,kind,binding,generation)=(1,'withdraw',100,1)")
+        cleanup_id = int(q("SELECT id FROM cpbot.jobs WHERE (cluster_id,kind,binding,generation)=(1,'withdraw',100,1)"))
+        drive({'operation': 'confirm', 'cluster': 1, 'job': cleanup_id, 'remote_id': 132}, timed('tick', 138))
+        assert q(f'SELECT state FROM cpbot.jobs WHERE id={cleanup_id}') == 'done'
+
+        # Deletion happened while the main post and a legacy proof were uncertain.
+        q("UPDATE cpbot.teachers SET deleted_at=123 WHERE (cluster_id,id)=(1,1); "
+          "UPDATE cpbot.reviews SET status='trashed' WHERE cluster_id=1; "
+          "UPDATE cpbot.jobs SET state='superseded' WHERE cluster_id=1 AND state IN ('pending','blocked'); "
+          "UPDATE cpbot.posts SET message=NULL WHERE cluster_id=1; "
+          "INSERT INTO cpbot.jobs(cluster_id,kind,binding,teacher,review,generation,state,attempt_generation) VALUES "
+          "(1,'post',1,1,0,3,'uncertain',2),(1,'proof',1,1,1,20261128,'uncertain',1)")
+        late_post = int(q("SELECT id FROM cpbot.jobs WHERE (cluster_id,kind,generation)=(1,'post',3)"))
+        late_proof = int(q("SELECT id FROM cpbot.jobs WHERE (cluster_id,kind,generation)=(1,'proof',20261128)"))
+        drive({'operation': 'confirm', 'cluster': 1, 'job': late_post, 'remote_id': 140},
+              {'operation': 'confirm', 'cluster': 1, 'job': late_proof, 'remote_id': 141})
+        assert q("SELECT count(*) FROM cpbot.jobs WHERE cluster_id=1 AND kind IN ('redact','redactproof','redactpost') AND state='pending'") == '6'
+        # With publishing paused, cleanup remains queued and no remote call is made.
+        q("INSERT INTO cpbot.settings VALUES(1,'publishing_paused','1')")
+        drive(timed('tick', 142))
+        q("UPDATE cpbot.settings SET value='0' WHERE (cluster_id,key)=(1,'publishing_paused')")
+        cleanup = q("SELECT j.kind,coalesce(p.message,proof.message,j.target_message) FROM cpbot.jobs j "
+                    "LEFT JOIN cpbot.reviews r ON (r.cluster_id,r.id)=(j.cluster_id,j.review) "
+                    "LEFT JOIN cpbot.publications p ON (p.cluster_id,p.binding,p.review,p.generation)=(j.cluster_id,j.binding,j.review,j.generation) AND j.kind='redact' "
+                    "LEFT JOIN cpbot.proof_publications proof ON (proof.cluster_id,proof.binding,proof.review,proof.generation)=(j.cluster_id,j.binding,j.review,j.generation) AND j.kind='redactproof' "
+                    "WHERE j.cluster_id=1 AND j.state='pending' ORDER BY coalesce(r.data->>'时间',''),j.review,j.id")
+        expected_cleanup = []
+        for row in cleanup.splitlines():
+            kind, message = row.split('|')
+            if kind == 'redactpost':
+                expected_cleanup.append(success('editMessageText', True))
+            elif int(message) in (132, 141):
+                expected_cleanup.extend([failure('deleteMessage', 400, "Bad Request: message can't be deleted"),
+                                         success('editMessageMedia', True)])
+            else:
+                expected_cleanup.append(success('deleteMessage', True))
+        _, calls = drive(*(timed('tick', offset) for offset in range(150, 190, 4)), expected=expected_cleanup)
+        assert any(c['method'] == 'editMessageText' and c['params']['message_id'] == 140 for c in calls)
+        assert any(c['method'] == 'editMessageMedia' and c['params']['message_id'] == 141 for c in calls)
+        assert q("SELECT count(*) FROM cpbot.jobs WHERE cluster_id=1 AND kind IN ('redact','redactproof','redactpost') AND state<>'done'") == '0'
+        # Retrying an old creation after deletion must not publish a live teacher card.
+        q("INSERT INTO cpbot.jobs(cluster_id,kind,binding,teacher,generation) VALUES(1,'post',1,1,4)")
+        drive(timed('tick', 200), expected=[success('editMessageText', True)])
+        # A deleted teacher's old main post can be reconciled after a rebuild,
+        # without replacing the current post's recorded location.
+        q("INSERT INTO cpbot.jobs(cluster_id,kind,binding,teacher,generation,state,attempt_generation) "
+          "VALUES(1,'summary',1,1,20261129,'uncertain',1)")
+        old_post = int(q("SELECT id FROM cpbot.jobs WHERE (cluster_id,kind,generation)=(1,'summary',20261129)"))
+        _, calls = drive({'operation': 'confirm', 'cluster': 1, 'job': old_post, 'remote_id': 143}, timed('tick', 204),
+                         expected=[success('editMessageText', True)])
+        assert calls[0]['params']['message_id'] == 143
+        assert q('SELECT message FROM cpbot.posts WHERE cluster_id=1') == '140'
+        assert q("SELECT state,target_message FROM cpbot.jobs WHERE (cluster_id,kind,generation)=(1,'redactpost',1)") == 'done|143'
+
+        # Older code could mark cleanup done, then register a different remote
+        # message for the same replica. Reconcile once on first upgraded start.
+        q("UPDATE cpbot.publications SET message=144 WHERE (cluster_id,binding,review)=(1,100,1); "
+          "DELETE FROM cpbot.settings WHERE (cluster_id,key)=(1,'public_cleanup_v1')")
+        drive({'operation': 'recover'}, {'operation': 'recover'})
+        assert q("SELECT state FROM cpbot.jobs WHERE (cluster_id,kind,binding,generation)=(1,'redact',100,1)") == 'pending'
+        assert q("SELECT count(*) FROM cpbot.jobs WHERE cluster_id=1 AND kind IN ('redact','redactproof','redactpost') AND state='pending'") == '6'
+        _, calls = drive(*(timed('tick', offset) for offset in range(210, 234, 4)), expected=[
+            success('editMessageText', True), *(success('deleteMessage', True) for _ in range(5)),
+        ])
+        assert any(c['params']['message_id'] == 144 for c in calls)
+        drive({'operation': 'recover'}, timed('tick', 240))
+        assert q("SELECT count(*) FROM cpbot.jobs WHERE cluster_id=1 AND kind IN ('redact','redactproof','redactpost') AND state<>'done'") == '0'
+
+        # Daily inspection history is compacted, while send keys, unknown
+        # results and cleanup markers retain their recovery meaning.
+        q("UPDATE cpbot.jobs SET state='done' WHERE cluster_id=2; "
+          "INSERT INTO cpbot.jobs(cluster_id,kind,binding,teacher,review,generation,state) VALUES "
+          "(2,'check',1,1,1,20261124,'uncertain'),(2,'withdraw',1,1,1,1,'done'),"
+          "(2,'comment',1,1,1,1,'done') ON CONFLICT DO NOTHING")
+        for day in range(1, 16):
+            q("UPDATE cpbot.jobs SET state='done' WHERE cluster_id=2 AND state='pending'")
+            drive(timed('nightly', 86400 * day))
+        assert q("SELECT count(*) FROM cpbot.jobs WHERE cluster_id=2 AND kind='health'") == '1'
+        assert q("SELECT count(*) FROM cpbot.jobs WHERE cluster_id=2 AND kind='check' AND state='uncertain'") == '1'
+        assert q("SELECT count(*) FROM cpbot.jobs WHERE cluster_id=2 AND kind='check' AND state<>'uncertain'") == '1'
+        assert q("SELECT count(*) FROM cpbot.jobs WHERE cluster_id=2 AND kind='comment' AND generation=1") == '1'
+        assert q("SELECT count(*) FROM cpbot.jobs WHERE cluster_id=2 AND kind='withdraw'") == '1'
+        assert int(q("SELECT value FROM cpbot.settings WHERE (cluster_id,key)=(2,'jobs_archived')")) >= 40
+        assert q('SELECT count(*) FROM cpbot.publications WHERE cluster_id=2') == '1'
+
+        q("UPDATE cpbot.settings SET value='0' WHERE (cluster_id,key)=(2,'publishing_paused'); "
+          "UPDATE cpbot.jobs SET due=1000000000000 WHERE state='pending'; "
+          "INSERT INTO cpbot.jobs(cluster_id,kind,binding,teacher,generation) VALUES(2,'checkpost',1,1,20261231)")
+        drive(timed('tick', 16 * 86400), expected=[('editMessageText', 429, 'upstream rate limit')])
+        assert q("SELECT state,error FROM cpbot.jobs WHERE (cluster_id,kind,generation)=(2,'checkpost',20261231)") == 'pending|Telegram 限流'
+        drive(timed('tick', 16 * 86400 + 10))
+        drive(timed('tick', 16 * 86400 + 12), expected=[success('editMessageText', True)])
+        assert q("SELECT state FROM cpbot.jobs WHERE (cluster_id,kind,generation)=(2,'checkpost',20261231)") == 'done'
+
         return ['pending_proof_no_blind_retry', 'admin_remote_id_registration', 'replica_rebuild',
                 'automatic_forward_wait_and_mapping', 'thread_photo_comment_markup', 'single_multipart_photo_and_caption',
                 'telegram_429_and_global_pacing', 'telegram_502_uncertain', 'admin_confirmation_preserves_photo_type',
                 'nightly_once_per_day', 'paused_cluster_excluded', 'withdrawn_proof_replaced', 'invalid_binding_blocked',
-                'no_new_legacy_proof_reply', 'overlong_caption_blocks_only_affected_review']
+                'no_new_legacy_proof_reply', 'overlong_caption_blocks_only_affected_review',
+                'startup_catches_historical_withdrawals_once', 'withdrawal_covers_all_generations_and_targets',
+                'late_text_confirmation_keeps_attempt_generation', 'missing_withdrawn_copy_does_not_rebuild',
+                'late_photo_confirmation_requeues_cleanup', 'cleanup_confirmation_does_not_requeue_itself',
+                'late_post_and_legacy_proof_confirmation_after_deletion', 'cleanup_obeys_pause_and_binding_state',
+                'old_deletion_uses_neutral_image_fallback', 'deleted_teacher_never_republished',
+                'late_historical_post_cleanup_keeps_current_location',
+                'existing_photo_schema_upgrades_cleanup_metadata', 'old_completed_cleanup_reconciled_once',
+                'multi_day_inspection_compaction_preserves_send_cleanup_and_uncertain_records',
+                'http_429_header_preserves_durable_retry_delay']
     finally:
         server.shutdown()
         server.server_close()

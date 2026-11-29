@@ -31,7 +31,7 @@ func New(db *pgx.Conn, api *telegram.Client, username string, botID int64, sqlit
 type job struct {
 	id, cid, binding, teacher, review, revision, channel int64
 	kind, mode                                           string
-	discussion, post, root, generation                   *int64
+	discussion, post, root, generation, target           *int64
 }
 
 func (j job) replica() int64 {
@@ -44,7 +44,7 @@ func (j job) replica() int64 {
 func (j job) destination() int64 {
 	if j.discussion != nil {
 		switch j.kind {
-		case "comment", "check", "commentbuttons", "proof", "redact", "redactproof":
+		case "comment", "check", "commentbuttons", "proof", "redact", "redactproof", "withdraw", "withdrawproof":
 			return *j.discussion
 		}
 	}
@@ -54,9 +54,19 @@ func (j job) destination() int64 {
 func seconds(t time.Time) float64 { return float64(t.UnixMicro()) / 1e6 }
 
 func (w *Worker) Recover(ctx context.Context) error {
-	_, err := w.db.Exec(ctx, `UPDATE cpbot.jobs SET state='uncertain',
-		error='进程在请求期间中断，请核对远端消息' WHERE state='sending'`)
-	return err
+	return pgx.BeginFunc(ctx, w.db, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `UPDATE cpbot.jobs SET state='uncertain',
+			error='进程在请求期间中断，请核对远端消息' WHERE state='sending'`); err != nil {
+			return err
+		}
+		if err := EnqueueCleanup(ctx, tx, 0, 0, 0); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, `INSERT INTO cpbot.settings(cluster_id,key,value)
+			SELECT id,'public_cleanup_v1','1' FROM cpbot.clusters
+			ON CONFLICT(cluster_id,key) DO UPDATE SET value=excluded.value`)
+		return err
+	})
 }
 
 func (w *Worker) AutomaticForward(ctx context.Context, msg telegram.Message) (bool, error) {
@@ -104,7 +114,7 @@ func (w *Worker) Tick(ctx context.Context, now time.Time) error {
 	}
 	var j job
 	err := w.db.QueryRow(ctx, `SELECT j.id,j.cluster_id,j.kind,j.binding,j.teacher,j.review,j.generation,
-		b.mode,b.chat_id,b.discussion,p.message,p.root,p.generation
+		b.mode,b.chat_id,b.discussion,p.message,p.root,p.generation,j.target_message
 		FROM cpbot.jobs j
 		JOIN cpbot.bindings b ON (b.cluster_id,b.id)=(j.cluster_id,j.binding)
 		JOIN cpbot.cluster_authorizations a ON a.cluster_id=j.cluster_id
@@ -116,7 +126,7 @@ func (w *Worker) Tick(ctx context.Context, now time.Time) error {
 		CASE j.kind WHEN 'health' THEN 0 WHEN 'post' THEN 1 WHEN 'checkpost' THEN 2 ELSE 3 END,
 		coalesce(r.data->>'时间',''),j.review,j.id LIMIT 1`, seconds(now), w.lastCID).
 		Scan(&j.id, &j.cid, &j.kind, &j.binding, &j.teacher, &j.review, &j.revision,
-			&j.mode, &j.channel, &j.discussion, &j.post, &j.root, &j.generation)
+			&j.mode, &j.channel, &j.discussion, &j.post, &j.root, &j.generation, &j.target)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil
 	}
@@ -246,7 +256,7 @@ func (w *Worker) handleFailure(ctx context.Context, j job, now time.Time, cause 
 		return w.failJob(ctx, j, "uncertain", "请求结果不明，请核对后处理", false)
 	case missingMessage(text):
 		switch j.kind {
-		case "redact", "redactproof", "redactpost", "commentbuttons":
+		case "redact", "redactproof", "redactpost", "withdraw", "withdrawproof", "commentbuttons":
 			return w.complete(ctx, j, delivery{note: "远端消息已不存在"})
 		}
 		return w.handleMissing(ctx, j)

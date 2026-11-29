@@ -57,6 +57,23 @@ def go_binary(root=ROOT):
     return root / '.runtime' / 'cpbot-go'
 
 
+def install_go_binary(content):
+    # The bot and Mini App can still be executing the old inode. Never truncate it.
+    target = go_binary()
+    target.parent.mkdir(mode=0o700, exist_ok=True)
+    descriptor, name = tempfile.mkstemp(prefix='cpbot-install-', dir=target.parent)
+    staged = Path(name)
+    try:
+        with os.fdopen(descriptor, 'wb') as destination:
+            shutil.copyfileobj(content, destination)
+            destination.flush()
+            os.fchmod(destination.fileno(), 0o700)
+            os.fsync(destination.fileno())
+        os.replace(staged, target)
+    finally:
+        staged.unlink(missing_ok=True)  # One explicit temporary file.
+
+
 def go_command(action, root=ROOT):
     subprocess.run([str(go_binary(root)), action], cwd=root, check=True)
 
@@ -259,13 +276,26 @@ def ctl(*args, unit='cpbot.service', **kwargs):
     return subprocess.run(['systemctl', *args, unit], **kwargs)
 
 
-def restart_mini_app():
+def mini_app_active():
     unit = 'cpbot-mini-app.service'
     state = ctl('is-active', '--quiet', unit=unit)
     if state.returncode in (3, 4):  # Inactive or not installed.
-        return
+        return False
     state.check_returncode()
-    ctl('try-restart', unit=unit, check=True)
+    return True
+
+
+def restart_mini_app(was_active=None):
+    unit = 'cpbot-mini-app.service'
+    if was_active is None:
+        if not mini_app_active():
+            return
+        action = 'try-restart'
+    elif was_active:
+        action = 'restart'  # Also recover a Mini App whose candidate failed to start.
+    else:
+        return
+    ctl(action, unit=unit, check=True)
     time.sleep(3)
     ctl('is-active', '--quiet', unit=unit, check=True)
     print('小程序服务已重启。')
@@ -343,9 +373,11 @@ def upgrade(source):
                    env={**os.environ, 'PYTHONPATH': str(source), 'PYTHONDONTWRITEBYTECODE': '1'})
     _, db = configuration()
     was_active = ctl('is-active', '--quiet').returncode == 0
+    go_mode = engine() == 'go'
+    mini_was_active = mini_app_active() if go_mode else False
     # Fail on an unusable data path before stopping the currently healthy service.
     db.parent.mkdir(parents=True, exist_ok=True)
-    if engine() == 'go':
+    if go_mode:
         build_go(source)
         go_command('check', source)
         ctl('stop', check=True)
@@ -366,6 +398,7 @@ def upgrade(source):
         if was_active:
             ctl('start', check=True)
         raise
+    copy_error = None
     with lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -379,13 +412,17 @@ def upgrade(source):
             for name in inventory:
                 (ROOT / name).parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(source / name, ROOT / name)
-            if engine() == 'go':
-                shutil.copy2(go_binary(source), go_binary())
-        except BaseException:
+            if go_mode:
+                with go_binary(source).open('rb') as content:
+                    install_go_binary(content)
+        except BaseException as error:
             restore_code(archive)
-            if was_active:
-                ctl('start', check=True)
-            raise
+            copy_error = error
+    if copy_error is not None:
+        # Release the data lock before restarting the restored polling process.
+        if was_active:
+            ctl('start', check=True)
+        raise copy_error
     # Keep the installed service definition and its execution identity unchanged.
     # Updating the service itself is an explicit `install` operation.
     try:
@@ -393,12 +430,16 @@ def upgrade(source):
             ctl('start', check=True)
             time.sleep(5)
             ctl('is-active', '--quiet', check=True)
+        if go_mode:
+            restart_mini_app(mini_was_active)
     except BaseException:
         ctl('stop', check=True)
         restore_code(archive)
         if was_active:
             ctl('start', check=True)
-        raise ValueError('新版进程启动失败，已恢复旧代码。请查看日志；升级前备份位于 %s' % archive) from None
+        if go_mode:
+            restart_mini_app(mini_was_active)
+        raise ValueError('新版进程启动失败，已恢复旧代码及原服务运行状态。请查看日志；升级前备份位于 %s' % archive) from None
     print('升级完成；.env 和数据库保留。' + ('服务已启动，请查看日志确认 Telegram 连接。' if was_active else '原服务未运行，升级后保持停止。'))
 
 
@@ -413,9 +454,7 @@ def restore_code(archive):
                     shutil.copyfileobj(content, destination)
         if engine() == 'go':
             with saved.extractfile('runtime/cpbot-go') as content:
-                with open(go_binary(), 'wb') as destination:
-                    shutil.copyfileobj(content, destination)
-            go_binary().chmod(0o700)
+                install_go_binary(content)
     print('已恢复升级前的代码。', flush=True)
 
 

@@ -433,16 +433,14 @@ func (b *Bot) trashTeacher(ctx context.Context, uid, cid, id int64) error {
 		statements := []string{
 			`UPDATE cpbot.reviews SET status='trashed',expires=NULL WHERE (cluster_id,teacher)=($1,$2)`,
 			`UPDATE cpbot.jobs SET state='superseded' WHERE (cluster_id,teacher)=($1,$2) AND state IN ('pending','blocked')`,
-			`INSERT INTO cpbot.jobs(cluster_id,kind,binding,teacher,review,generation)
-			SELECT p.cluster_id,'redact',p.binding,r.teacher,r.id,p.generation FROM cpbot.publications p JOIN cpbot.reviews r ON (r.cluster_id,r.id)=(p.cluster_id,p.review) WHERE (r.cluster_id,r.teacher)=($1,$2)
-			UNION ALL SELECT p.cluster_id,'redactproof',p.binding,r.teacher,r.id,p.generation FROM cpbot.proof_publications p JOIN cpbot.reviews r ON (r.cluster_id,r.id)=(p.cluster_id,p.review) WHERE (r.cluster_id,r.teacher)=($1,$2)
-			UNION ALL SELECT cluster_id,'redactpost',binding,teacher,0,generation FROM cpbot.posts WHERE (cluster_id,teacher)=($1,$2) AND message IS NOT NULL
-			ON CONFLICT(cluster_id,kind,binding,teacher,review,generation) DO NOTHING`,
 		}
 		for _, sql := range statements {
 			if _, err := tx.Exec(ctx, sql, cid, id); err != nil {
 				return err
 			}
+		}
+		if err := publish.EnqueueCleanup(ctx, tx, cid, id, 0); err != nil {
+			return err
 		}
 		return logAction(ctx, tx, cid, uid, "删除老师（移入回收站）", id)
 	})
@@ -452,7 +450,7 @@ func (b *Bot) purgeTeacher(ctx context.Context, uid, cid, id int64) error {
 	return pgx.BeginFunc(ctx, b.db, func(tx pgx.Tx) error {
 		var trash, pending bool
 		err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM cpbot.teachers WHERE (cluster_id,id)=($1,$2) AND deleted_at IS NOT NULL),
-			EXISTS(SELECT 1 FROM cpbot.jobs WHERE (cluster_id,teacher)=($1,$2) AND (kind IN('redact','redactproof','redactpost') OR state='uncertain') AND state NOT IN('done','superseded'))`, cid, id).Scan(&trash, &pending)
+			EXISTS(SELECT 1 FROM cpbot.jobs WHERE (cluster_id,teacher)=($1,$2) AND (kind IN('redact','redactproof','redactpost','withdraw','withdrawproof') OR state IN ('sending','uncertain')) AND state NOT IN('done','superseded'))`, cid, id).Scan(&trash, &pending)
 		if err != nil {
 			return err
 		}

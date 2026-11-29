@@ -9,11 +9,13 @@ from pathlib import Path
 import shlex
 import shutil
 import sqlite3
+import socket as sockets
 import tarfile
 import subprocess
 import sys
 import tempfile
 import time
+import traceback
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -134,8 +136,8 @@ def exercise_server(base, source, executable, pg_bin, environment, command, sql,
     assert sql('restore', "SELECT value FROM cpbot.settings WHERE (cluster_id,key)=(1,'offset')") == (
         sql('runtime', "SELECT value FROM cpbot.settings WHERE (cluster_id,key)=(1,'offset')"))
 
-    # systemd is unavailable on macOS. Model its start/stop boundary while
-    # building, archiving, replacing and checking the actual binaries.
+    # systemd is unavailable on macOS. The unit driver runs the real Mini App
+    # and models only the polling service start/stop boundary (covered above).
     candidate = base / 'upgrade-candidate'
     shutil.copytree(server_root, candidate, ignore=shutil.ignore_patterns('.runtime', 'backups', '.maintenance.lock'))
     candidate_main = candidate / 'cmd' / 'cpbot' / 'main.go'
@@ -149,37 +151,94 @@ def exercise_server(base, source, executable, pg_bin, environment, command, sql,
     active, trace = base / 'service-active', base / 'service.log'
     active.touch()
     systemctl = fake_service / 'systemctl'
-    systemctl.write_text(f'''#!/bin/sh
-set -eu
-active={shlex.quote(str(active))}
-trace={shlex.quote(str(trace))}
-binary={shlex.quote(str(executable_path))}
-original={shlex.quote(str(executable))}
-printf '%s\\n' "$1" >> "$trace"
-case "$1" in
-    is-active) test -f "$active" ;;
-    stop) if test -f "$active"; then unlink "$active"; fi ;;
-    start)
-        if cmp -s "$binary" "$original"; then
-            "$binary" check >> "$trace" 2>&1
-            touch "$active"
-        else
-            "$binary" run >> "$trace" 2>&1
-        fi ;;
-    *) exit 2 ;;
-esac
-''')
+    systemctl.write_text('#!/bin/sh\nexec ' + shlex.quote(sys.executable) + ' ' +
+                         shlex.quote(str(ROOT/'lab/maintenance_service.py')) + ' "$@"\n')
     systemctl.chmod(0o700)
-    failed = command([*maintenance, 'upgrade', candidate], ok=False, env_overrides={
+    with sockets.socket() as listener:
+        listener.bind(('127.0.0.1', 0))
+        mini_listen = f'127.0.0.1:{listener.getsockname()[1]}'
+    service_env = {
         **environment, 'PATH': str(fake_service) + os.pathsep + environment['PATH'],
-    })
-    assert '新版进程启动失败，已恢复旧代码' in failed.stderr
-    assert active.exists() and trace.read_text().splitlines() == [
-        'is-active', 'stop', 'start', '验收：新版启动失败', 'stop', 'start', 'cpbot PostgreSQL schema 1 可用',
-    ]
-    assert (server_root / 'cmd' / 'cpbot' / 'main.go').read_text() == original_main
-    assert sql('runtime', 'SELECT count(*) FROM cpbot.reviews') == '4'
-    return ['postgres_backup_refuses_run_lock', 'postgres_server_backup_restore', 'failed_upgrade_restores_binary']
+        'CPBOT_MAINTENANCE_LAB': str(base), 'CPBOT_MINI_APP_LISTEN': mini_listen,
+    }
+    def service(action):
+        return command([systemctl, action, 'cpbot-mini-app.service'], env_overrides=service_env)
+
+    try:
+        service('start')
+        # A single copy failure must restore under the lock, then release it
+        # before starting the original polling service. Fault only the file IO.
+        copy_failure = base/'copy-failure.py'
+        copy_failure.write_text('''import importlib.util
+import pathlib
+import sys
+spec = importlib.util.spec_from_file_location('maintenance', sys.argv[1])
+maintenance = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(maintenance)
+original_copy = maintenance.shutil.copy2
+def copy_once(source, target, *args, **kwargs):
+    if pathlib.Path(target) == maintenance.ROOT / 'cpbot/api.py':
+        raise OSError('验收：复制中断')
+    return original_copy(source, target, *args, **kwargs)
+maintenance.shutil.copy2 = copy_once
+maintenance.upgrade(sys.argv[2])
+''')
+        failed = command([sys.executable, copy_failure, server_root/'deploy/operations.py', candidate],
+                         ok=False, env_overrides=service_env)
+        assert '验收：复制中断' in failed.stderr
+        assert active.exists() and 'polling start refused' not in trace.read_text()
+        service('is-active')
+        assert (server_root / 'cmd' / 'cpbot' / 'main.go').read_text() == original_main
+
+        old_pid = (base/'mini.pid').read_text()
+        old_inode = executable_path.stat().st_ino
+        failed = command([*maintenance, 'upgrade', candidate], ok=False, env_overrides=service_env)
+        assert '新版进程启动失败，已恢复旧代码' in failed.stderr
+        service('is-active')
+        assert active.exists() and (base/'mini.pid').read_text() != old_pid
+        assert executable_path.stat().st_ino != old_inode
+        assert (server_root / 'cmd' / 'cpbot' / 'main.go').read_text() == original_main
+        assert 'mini healthy during binary replacement' in trace.read_text()
+
+        # A candidate Mini App failure must roll back both services as well.
+        mini_start = '\tcase "serve-mini-app":\n'
+        assert original_main.count(mini_start) == 1
+        candidate_main.write_text(original_main.replace(mini_start, mini_start +
+            '\t\treturn errors.New("验收：新版小程序启动失败")\n'))
+        old_pid = (base/'mini.pid').read_text()
+        failed = command([*maintenance, 'upgrade', candidate], ok=False, env_overrides=service_env)
+        assert '已恢复旧代码及原服务运行状态' in failed.stderr
+        service('is-active')
+        assert active.exists() and (base/'mini.pid').read_text() != old_pid
+        assert (server_root / 'cmd' / 'cpbot' / 'main.go').read_text() == original_main
+        assert '验收：新版小程序启动失败' in (base/'mini-service.log').read_text()
+
+        candidate_main.write_text(original_main.replace(mini_start, mini_start +
+            '\t\tfmt.Println("验收：升级后小程序")\n'))
+        old_pid = (base/'mini.pid').read_text()
+        command([*maintenance, 'upgrade', candidate], env_overrides=service_env)
+        service('is-active')
+        assert active.exists() and (base/'mini.pid').read_text() != old_pid
+        assert '验收：升级后小程序' in (base/'mini-service.log').read_text()
+
+        service('stop')
+        # Inactive or missing Mini App, and inactive polling bot, stay stopped.
+        active.unlink()
+        for missing in (False, True):
+            if missing:
+                (base/'mini-missing').touch()
+            start_trace = len(trace.read_text())
+            command([*maintenance, 'upgrade', candidate], env_overrides=service_env)
+            assert not active.exists() and not (base/'mini.pid').exists()
+            assert 'restart cpbot-mini-app.service' not in trace.read_text()[start_trace:]
+        assert sql('runtime', 'SELECT count(*) FROM cpbot.reviews') == '4'
+        return ['postgres_backup_refuses_run_lock', 'postgres_server_backup_restore',
+                'copy_failure_restores_then_releases_data_lock',
+                'failed_upgrade_restores_binary_with_live_mini_app', 'mini_app_failure_restores_both_services',
+                'successful_upgrade_restarts_real_mini_app', 'atomic_binary_install_and_rollback',
+                'inactive_and_missing_services_remain_stopped']
+    finally:
+        service('stop')
 
 
 def main():
@@ -187,6 +246,22 @@ def main():
     print(f'Artifacts: {base}', flush=True)
     go = os.environ.get('CPBOT_GO', 'go')
     pg_bin = Path(os.environ.get('CPBOT_PG_BIN', ''))
+    shutil.copy2(ROOT/'lab/REPAIR_SCENARIOS.md', base/'SCENARIOS.md')
+    with tarfile.open(base/'source.tar.gz', 'w:gz') as archive:
+        inventory = {*FILES, *go_sources(ROOT), 'lab/REPAIR_SCENARIOS.md', 'lab/maintenance_service.py',
+                     'lab/postgres_migration_e2e.py', 'lab/postgres_publish_e2e.py',
+                     'lab/postgres_runtime_e2e.py', 'lab/publish-driver/main.go'}
+        for name in sorted(inventory):
+            archive.add(ROOT/name, arcname=name, recursive=False)
+    reproduce = ' '.join(shlex.quote(key + '=' + os.environ[key]) for key in (
+        'CPBOT_GO', 'CPBOT_PG_BIN', 'GOCACHE', 'GOMODCACHE', 'GOFLAGS', 'CPBOT_E2E_SCOPE') if key in os.environ)
+    (base/'REPRODUCE.md').write_text(
+        '# 复现\n\n工作目录：`' + str(ROOT) + '`。使用当前工作区源码，运行：\n\n```bash\n' +
+        reproduce + ' PYTHONDONTWRITEBYTECODE=1 ' + shlex.quote(sys.executable) +
+        ' lab/postgres_migration_e2e.py\n```\n\n真实 PostgreSQL 和 Go 应用；Telegram 使用回环 Bot API；'
+        'systemctl 使用本地服务驱动，Mini App 为真实 HTTP 进程。所有数据库和部署副本均在本产物目录，'
+        '测试结束停止临时服务，保留数据、请求和日志。`source.tar.gz` 保存本次源码及验收脚本，'
+        '不包含部署配置或真实数据；可展开到新目录后运行同一命令。\n', encoding='utf-8')
     db_root, socket, executable = base / 'pgdata', base / 'sock', base / 'cpbot'
     socket.mkdir(mode=0o700)
     logfile = base / 'commands.log'
@@ -271,12 +346,14 @@ def main():
             migrate('publish', source)
             publish_checks = exercise(base, source, command, sql, dsn('publish'))
 
-            migrate('runtime', source)
-            # Exercise starting from the schema used by an already-running installation.
-            sql('runtime', 'ALTER TABLE cpbot.publications DROP COLUMN photo; ALTER TABLE cpbot.jobs DROP COLUMN attempt_photo')
-            runtime_checks = exercise_runtime(base, source, sql, dsn('runtime'), JPEG)
+            runtime_checks, server_checks = [], []
+            if os.environ.get('CPBOT_E2E_SCOPE') != 'publish':
+                migrate('runtime', source)
+                # Exercise starting from the schema used by an already-running installation.
+                sql('runtime', 'ALTER TABLE cpbot.publications DROP COLUMN photo; ALTER TABLE cpbot.jobs DROP COLUMN attempt_photo')
+                runtime_checks = exercise_runtime(base, source, sql, dsn('runtime'), JPEG)
 
-            server_checks = exercise_server(base, source, executable, pg_bin, environment, command, sql, dsn('runtime'))
+                server_checks = exercise_server(base, source, executable, pg_bin, environment, command, sql, dsn('runtime'))
 
             secondary = clusters.stores[2]
             # Inject a cross-cluster route that the live application would reject.
@@ -302,6 +379,11 @@ def main():
                                'source_preserved', 'duplicate_target_rejected', 'sequence_floor']}
         (base / 'result.json').write_text(json.dumps(evidence, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
         print(json.dumps(evidence, ensure_ascii=False), flush=True)
+    except BaseException as error:
+        (base/'failure.log').write_text(traceback.format_exc(), encoding='utf-8')
+        (base/'result.json').write_text(json.dumps({'result': 'failed', 'error': str(error),
+                                                  'traceback': 'failure.log'}, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
+        raise
     finally:
         command([pg_bin / 'pg_ctl', '-D', db_root, '-m', 'fast', '-w', 'stop'])
 

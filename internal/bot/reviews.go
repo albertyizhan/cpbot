@@ -73,6 +73,7 @@ func (b *Bot) showPanel(ctx context.Context, uid int64, state panel, text string
 		params["message_id"] = state.message
 		err = b.api.Call(ctx, "editMessageText", params, nil)
 		if err == nil {
+			state.until = time.Now().Add(10 * time.Minute)
 			b.panels[uid] = state
 			return nil
 		}
@@ -87,6 +88,7 @@ func (b *Bot) showPanel(ctx context.Context, uid int64, state panel, text string
 		return err
 	}
 	state.message = result.ID
+	state.until = time.Now().Add(10 * time.Minute)
 	b.panels[uid] = state
 	return nil
 }
@@ -618,14 +620,19 @@ func (b *Bot) field(ctx context.Context, uid int64, state panel, field string) e
 		}
 		return b.show(ctx, uid, state, hints[field], [][]choice{back})
 	default:
-		var rows [][]choice
-		for score := 1; score <= 10; score++ {
-			if score%5 == 1 {
-				rows = append(rows, nil)
-			}
-			value := strconv.Itoa(score)
-			rows[len(rows)-1] = append(rows[len(rows)-1], choice{value, "score:" + field + ":" + value})
-		}
+		rows := scoreChoices("score:" + field + ":")
 		return b.show(ctx, uid, state, "请选择「"+field+"」的评分。", append(rows, back))
 	}
+}
+
+func scoreChoices(prefix string) [][]choice {
+	var rows [][]choice
+	for score := 1; score <= 10; score++ {
+		if score%5 == 1 {
+			rows = append(rows, nil)
+		}
+		value := strconv.Itoa(score)
+		rows[len(rows)-1] = append(rows[len(rows)-1], choice{value, prefix + value})
+	}
+	return rows
 }

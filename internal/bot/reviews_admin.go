@@ -28,7 +28,29 @@ func (b *Bot) reviewAdminAction(ctx context.Context, uid int64, state panel, kin
 		return true, b.reviewAdminPanel(ctx, uid, state, id, "")
 	case "admin.reviewedit":
 		state.object = id
-		return true, b.promptAdmin(ctx, uid, state, kind, `发送要更正的日期、评分或过程，例如 {"人照":8,"过程":"更正内容"}。`, fmt.Sprintf("admin.reviewdetail:%d", id))
+		return true, b.reviewEditPanel(ctx, uid, state, "")
+	case "admin.reviewjson":
+		return true, b.promptAdmin(ctx, uid, state, "admin.reviewedit", `发送要更正的日期、评分或过程，例如 {"人照":8,"过程":"更正内容"}。`, fmt.Sprintf("admin.reviewedit:%d", state.object))
+	case "admin.reviewfield":
+		back := []choice{{"返回更正字段", fmt.Sprintf("admin.reviewedit:%d", state.object)}}
+		state.input, state.mode = "admin.reviewfield", arg
+		if slices.Contains(pgstore.ScoreFields[:], arg) {
+			return true, b.show(ctx, uid, state, "请选择「"+arg+"」的评分。", append(scoreChoices("admin.reviewscore:"+arg+":"), back))
+		}
+		hint := map[string]string{"时间": "请输入评价日期 YYYY-MM-DD。", "过程": "请发送过程文字，最多 1600 字。带图时完整图片说明最多 1024 字。"}[arg]
+		if hint == "" {
+			return true, pgstore.UserError("包含不可修改的字段。")
+		}
+		return true, b.show(ctx, uid, state, hint, [][]choice{back})
+	case "admin.reviewscore":
+		field, score, _ := strings.Cut(arg, ":")
+		if !slices.Contains(pgstore.ScoreFields[:], field) {
+			return true, pgstore.UserError("包含不可修改的字段。")
+		}
+		if err := b.changeReview(ctx, uid, state.cluster, state.object, map[string]any{field: json.Number(score)}); err != nil {
+			return true, err
+		}
+		return true, b.reviewEditPanel(ctx, uid, state, "更正已保存，综合分和公开消息正在排队同步。")
 	case "admin.withdraw":
 		return true, b.show(ctx, uid, state, "撤下后车评不再计分，公开正文和证明图会换成撤下提示。", [][]choice{
 			{{"确认撤下", fmt.Sprintf("admin.withdrawyes:%d", id)}}, {{"取消", fmt.Sprintf("admin.reviewdetail:%d", id)}}})
@@ -74,6 +96,14 @@ func (b *Bot) reviewAdminInput(ctx context.Context, uid int64, state panel, text
 			return true, err
 		}
 		return true, b.reviewAdminPanel(ctx, uid, state, state.object, "更正已保存，评分和公开消息正在排队同步。")
+	case "admin.reviewfield":
+		if slices.Contains(pgstore.ScoreFields[:], state.mode) {
+			return true, pgstore.UserError("请使用 1～10 的评分按钮。")
+		}
+		if err := b.changeReview(ctx, uid, state.cluster, state.object, map[string]any{state.mode: text}); err != nil {
+			return true, err
+		}
+		return true, b.reviewEditPanel(ctx, uid, state, "更正已保存，公开消息正在排队同步。")
 	case "admin.btcontent", "admin.btname", "admin.bturl", "admin.btcolor":
 		if err := b.editButton(ctx, uid, state, state.input, text); err != nil {
 			return true, err
@@ -81,6 +111,46 @@ func (b *Bot) reviewAdminInput(ctx context.Context, uid int64, state panel, text
 		return true, b.buttonDetail(ctx, uid, state)
 	}
 	return false, nil
+}
+
+func (b *Bot) reviewEditPanel(ctx context.Context, uid int64, state panel, notice string) error {
+	var raw []byte
+	var teacher string
+	err := b.db.QueryRow(ctx, `SELECT r.data,t.name FROM cpbot.reviews r
+		JOIN cpbot.teachers t ON (t.cluster_id,t.id)=(r.cluster_id,r.teacher)
+		WHERE (r.cluster_id,r.id,r.status)=($1,$2,'accepted')`, state.cluster, state.object).Scan(&raw, &teacher)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return pgstore.UserError("仅可处理正式有效车评。")
+	}
+	if err != nil {
+		return err
+	}
+	data := map[string]any{}
+	decoder := json.NewDecoder(strings.NewReader(string(raw)))
+	decoder.UseNumber()
+	if err := decoder.Decode(&data); err != nil {
+		return err
+	}
+	text := fmt.Sprintf("更正车评 #%d · %s\n选择要更正的字段，保存后同步到公开消息。", state.object, teacher)
+	if notice != "" {
+		text += "\n" + notice
+	}
+	var rows [][]choice
+	for _, field := range pgstore.InputFields {
+		if field == "老师" || field == "出击证明" {
+			continue
+		}
+		text += fmt.Sprintf("\n【%s】：%v", field, data[field])
+		if len(rows) == 0 || len(rows[len(rows)-1]) == 2 {
+			rows = append(rows, nil)
+		}
+		rows[len(rows)-1] = append(rows[len(rows)-1], choice{field, "admin.reviewfield:" + field})
+	}
+	text += fmt.Sprintf("\n【综合】：%v", data["综合"])
+	rows = append(rows, []choice{{"批量更正（JSON）", "admin.reviewjson"}}, []choice{{"返回车评", fmt.Sprintf("admin.reviewdetail:%d", state.object)}})
+	// Accept the previous JSON input here too, so existing usage still works.
+	state.input = "admin.reviewedit"
+	return b.show(ctx, uid, state, text, rows)
 }
 
 func (b *Bot) reviewAdminPanel(ctx context.Context, uid int64, state panel, id int64, notice string) error {
@@ -183,17 +253,22 @@ func (b *Bot) changeReview(ctx context.Context, uid, cid, id int64, changes map[
 		if _, err := tx.Exec(ctx, `UPDATE cpbot.reviews SET status=$3,data=$4,version=version+1 WHERE (cluster_id,id)=($1,$2)`, cid, id, status, data); err != nil {
 			return err
 		}
+		if changes == nil {
+			if err := publish.EnqueueCleanup(ctx, tx, cid, teacher, id); err != nil {
+				return err
+			}
+		}
 		queries := []string{
 			`INSERT INTO cpbot.jobs(cluster_id,kind,binding,teacher,review,generation)
-			SELECT b.cluster_id,CASE WHEN b.mode='thread' THEN 'check' ELSE 'feed' END,b.id,$3,$2,$4
-			FROM cpbot.bindings b WHERE b.cluster_id=$1 AND EXISTS(SELECT 1 FROM cpbot.publications p WHERE (p.cluster_id,p.binding,p.review)=(b.cluster_id,b.id,$2))
+			SELECT b.cluster_id,CASE WHEN b.mode='thread' THEN 'check' ELSE 'feed' END,b.id,$3::bigint,$2::bigint,$4::bigint
+			FROM cpbot.bindings b WHERE b.cluster_id=$1 AND $5::boolean AND EXISTS(SELECT 1 FROM cpbot.publications p WHERE (p.cluster_id,p.binding,p.review)=(b.cluster_id,b.id,$2))
 			UNION ALL SELECT b.cluster_id,'proof',b.id,$3,$2,$4 FROM cpbot.bindings b
-			WHERE b.cluster_id=$1 AND EXISTS(SELECT 1 FROM cpbot.proof_publications p WHERE (p.cluster_id,p.binding,p.review)=(b.cluster_id,b.id,$2))
+			WHERE b.cluster_id=$1 AND $5 AND EXISTS(SELECT 1 FROM cpbot.proof_publications p WHERE (p.cluster_id,p.binding,p.review)=(b.cluster_id,b.id,$2))
 			UNION ALL SELECT b.cluster_id,'summary',b.id,$3,0,$4 FROM cpbot.bindings b WHERE b.cluster_id=$1 AND b.mode='thread'
 			ON CONFLICT(cluster_id,kind,binding,teacher,review,generation) DO NOTHING`,
 		}
 		for _, sql := range queries {
-			if _, err := tx.Exec(ctx, sql, cid, id, teacher, time.Now().UnixMicro()); err != nil {
+			if _, err := tx.Exec(ctx, sql, cid, id, teacher, time.Now().UnixMicro(), changes != nil); err != nil {
 				return err
 			}
 		}

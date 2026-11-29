@@ -25,16 +25,24 @@ var schema string
 //go:embed photo_publications.sql
 var photoPublications string
 
-// Upgrade adds photo delivery metadata. The original column contract remains usable.
+//go:embed cleanup_jobs.sql
+var cleanupJobs string
+
+// Upgrade adds delivery and cleanup metadata. The original column contract remains usable.
 // Call under the same database owner lock used by the running bot.
 func Upgrade(ctx context.Context, db *pgx.Conn) error {
 	return pgx.BeginFunc(ctx, db, func(tx pgx.Tx) error {
 		var applied bool
 		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM information_schema.columns
-			WHERE table_schema='cpbot' AND table_name='publications' AND column_name='photo')`).Scan(&applied); err != nil || applied {
+			WHERE table_schema='cpbot' AND table_name='publications' AND column_name='photo')`).Scan(&applied); err != nil {
 			return err
 		}
-		_, err := tx.Exec(ctx, photoPublications)
+		if !applied {
+			if _, err := tx.Exec(ctx, photoPublications); err != nil {
+				return err
+			}
+		}
+		_, err := tx.Exec(ctx, cleanupJobs)
 		return err
 	})
 }
@@ -119,6 +127,9 @@ func MigrateSQLite(ctx context.Context, dsn, source string, checkOnly bool) (Mig
 		return report, err
 	}
 	if _, err := tx.Exec(ctx, photoPublications); err != nil {
+		return report, err
+	}
+	if _, err := tx.Exec(ctx, cleanupJobs); err != nil {
 		return report, err
 	}
 	report.ReferencedProofs = footer.ReferencedProofs

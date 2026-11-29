@@ -122,6 +122,8 @@ func (c *Client) request(ctx context.Context, method, contentType string, body i
 	if err != nil {
 		return err
 	}
+	resume := beginIOWait(ctx)
+	defer resume()
 	for {
 		attemptCtx, cancel := context.WithTimeout(ctx, timeout)
 		req, err := http.NewRequestWithContext(attemptCtx, http.MethodPost, c.base+"/"+method, bytes.NewReader(payload))
@@ -152,15 +154,15 @@ func (c *Client) request(ctx context.Context, method, contentType string, body i
 		resp.Body.Close()
 		cancel()
 		if decodeErr != nil {
+			retry, _ := strconv.Atoi(retryHeader)
 			if retryRateLimit && statusCode == http.StatusTooManyRequests {
-				retry, _ := strconv.Atoi(retryHeader)
 				if err := waitRateLimit(ctx, retry); err != nil {
 					return err
 				}
 				continue
 			}
 			if statusCode >= 400 {
-				return &Error{Code: statusCode}
+				return &Error{Code: statusCode, RetryAfter: retry}
 			}
 			return &Error{}
 		}
@@ -321,6 +323,8 @@ func (c *Client) Download(ctx context.Context, fileID string, maxBytes int64) ([
 	endpoint := c.base[:index] + "/file" + c.base[index:] + "/" + strings.Join(segments, "/")
 	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
+	resume := beginIOWait(ctx)
+	defer resume()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return nil, &Error{}
@@ -341,4 +345,20 @@ func (c *Client) Download(ctx context.Context, fileID string, maxBytes int64) ([
 		return nil, fmt.Errorf("Telegram 文件超过大小限制")
 	}
 	return data, nil
+}
+
+type ioWaitKey struct{}
+
+// WithIOWait lets a serial state owner release its execution lease during
+// transport I/O and rate-limit waits. The returned function reacquires it before
+// the caller touches application state. Other clients keep their usual behavior.
+func WithIOWait(ctx context.Context, leave func() func()) context.Context {
+	return context.WithValue(ctx, ioWaitKey{}, leave)
+}
+
+func beginIOWait(ctx context.Context) func() {
+	if leave, ok := ctx.Value(ioWaitKey{}).(func() func()); ok {
+		return leave()
+	}
+	return func() {}
 }

@@ -17,6 +17,8 @@
 
 使用 `bash manage.sh update` 更新 Go 版本时，构建和机器人更新成功后，脚本会重启正在运行的 `cpbot-mini-app.service`。首次用旧脚本拉取这项修复时，更新完成后需执行一次 `sudo systemctl restart cpbot-mini-app.service`，再退出 Telegram 小程序并重新打开。
 
+`bash manage.sh upgrade /path/to/cpbot-new` 的 Go 目录升级同样会重启原本运行的小程序。安装和失败回退均原子替换二进制；机器人或小程序启动检查失败时恢复原代码和原服务状态。停止或未安装的小程序不会被升级操作自动启动。使用尚不具备这项修复的旧维护脚本做第一次目录升级时，应先停止小程序，升级后再手动启动；新代码不能改变当前正在执行的旧脚本。
+
 临时隐藏入口时，清空 `CPBOT_MINI_APP_URL` 后重启机器人。需要同时关闭小程序服务时，停止对应的 systemd 服务。
 
 ## 独立环境验收

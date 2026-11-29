@@ -8,7 +8,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
-	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -16,7 +16,6 @@ import (
 	"cpbot/internal/publish"
 	"cpbot/internal/telegram"
 	"github.com/jackc/pgx/v5"
-	"strings"
 )
 
 type Bot struct {
@@ -86,102 +85,6 @@ func Run(ctx context.Context, db *pgx.Conn, api *telegram.Client, source string,
 	b := Bot{db: db, api: api, me: me, publisher: worker, source: path, admins: admins, panels: make(map[int64]panel), triggers: make(map[[2]int64]time.Time), miniAppURL: miniAppURL}
 	slog.Info("cpbot 已启动", "username", me.Username)
 	return b.poll(ctx)
-}
-
-func (b *Bot) poll(ctx context.Context) error {
-	var saved *string
-	if err := b.db.QueryRow(ctx, `SELECT (SELECT value FROM cpbot.settings WHERE (cluster_id,key)=(1,'offset'))`).Scan(&saved); err != nil {
-		return err
-	}
-	var offset int64
-	if saved != nil {
-		var err error
-		offset, err = strconv.ParseInt(*saved, 10, 64)
-		if err != nil || offset < 0 {
-			return errors.New("数据库中的 Telegram offset 无效")
-		}
-	}
-	var nextCleanup time.Time
-	for ctx.Err() == nil {
-		now := time.Now()
-		if !now.Before(nextCleanup) {
-			if err := b.cleanup(ctx, now); err != nil {
-				return err
-			}
-			for user, state := range b.panels {
-				if now.After(state.until) {
-					delete(b.panels, user)
-				}
-			}
-			nextCleanup = now.Add(time.Minute)
-		}
-		if err := b.publisher.ScheduleNightly(ctx, now); err != nil {
-			return err
-		}
-		if err := b.publisher.Tick(ctx, now); err != nil {
-			return err
-		}
-		pollTime, err := b.publisher.PollTimeout(ctx)
-		if err != nil {
-			return err
-		}
-		var updates []telegram.Update
-		err = b.api.Call(ctx, "getUpdates", telegram.Params{"offset": offset, "timeout": pollTime, "limit": 20,
-			"allowed_updates": []string{"message", "edited_message", "callback_query", "chat_member", "my_chat_member"}}, &updates)
-		if ctx.Err() != nil {
-			return nil
-		}
-		if err != nil {
-			var apiError *telegram.Error
-			if !errors.As(err, &apiError) {
-				return err
-			}
-			if apiError.Code == 401 || apiError.Code == 409 {
-				return errors.New("Token 无效或存在另一个轮询 / Webhook 实例，请检查配置")
-			}
-			slog.Warn("Telegram 轮询失败", "code", apiError.Code)
-			wait(ctx, time.Duration(max(3, apiError.RetryAfter))*time.Second)
-			continue
-		}
-		for _, update := range updates {
-			if ctx.Err() != nil {
-				return nil
-			}
-			if update.ID < offset {
-				continue
-			}
-			err := b.handle(ctx, update)
-			if err != nil && ctx.Err() != nil {
-				return nil
-			}
-			if err != nil {
-				var remote *telegram.Error
-				if !errors.As(err, &remote) {
-					return fmt.Errorf("处理 Telegram 更新 %d：%w", update.ID, err)
-				}
-				slog.Warn("Telegram 响应失败", "update", update.ID, "code", remote.Code)
-				slog.Warn("Telegram 响应结果不明，不自动重放更新", "update", update.ID, "code", remote.Code)
-				if remote.RetryAfter > 0 {
-					wait(ctx, time.Duration(remote.RetryAfter)*time.Second)
-				}
-			}
-			offset = update.ID + 1
-			if _, err := b.db.Exec(ctx, `INSERT INTO cpbot.settings(cluster_id,key,value) VALUES(1,'offset',$1)
-				ON CONFLICT (cluster_id,key) DO UPDATE SET value=excluded.value`, strconv.FormatInt(offset, 10)); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
-
-func wait(ctx context.Context, duration time.Duration) {
-	timer := time.NewTimer(duration)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-	case <-timer.C:
-	}
 }
 
 func (b *Bot) handle(ctx context.Context, update telegram.Update) error {

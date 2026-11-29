@@ -8,6 +8,7 @@ import (
 	"os"
 	"time"
 
+	"cpbot/internal/pgstore"
 	"cpbot/internal/publish"
 	"cpbot/internal/telegram"
 	"github.com/jackc/pgx/v5"
@@ -46,6 +47,8 @@ func run() error {
 	for _, next := range steps {
 		var result any
 		switch next.Operation {
+		case "upgrade":
+			err = pgstore.Upgrade(ctx, db)
 		case "recover":
 			err = worker.Recover(ctx)
 		case "tick":

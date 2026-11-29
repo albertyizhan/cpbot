@@ -49,7 +49,8 @@ func rebuild(ctx context.Context, tx pgx.Tx, cid, bid, tid int64) error {
 		return err
 	}
 	_, err = tx.Exec(ctx, `UPDATE cpbot.jobs SET state='superseded'
-		WHERE (cluster_id,binding,teacher)=($1,$2,$3) AND state IN ('pending','blocked')`, cid, bid, tid)
+		WHERE (cluster_id,binding,teacher)=($1,$2,$3) AND state IN ('pending','blocked')
+		AND kind NOT IN ('withdraw','withdrawproof','redact','redactproof','redactpost')`, cid, bid, tid)
 	if err != nil {
 		return err
 	}
@@ -166,6 +167,27 @@ func scheduleCluster(ctx context.Context, tx pgx.Tx, cid, revision int64, day st
 			return err
 		}
 	}
+	// Keep the latest inspection marker for each location. Publication and
+	// cleanup jobs retain their keys: re-creating those could repeat a send.
+	archived, err := tx.Exec(ctx, `DELETE FROM cpbot.jobs old WHERE old.cluster_id=$1
+		AND old.state IN ('done','superseded') AND EXISTS(
+			SELECT 1 FROM cpbot.jobs newer WHERE
+			(newer.cluster_id,newer.binding,newer.teacher,newer.review,newer.kind)=
+			(old.cluster_id,old.binding,old.teacher,old.review,old.kind)
+			AND ((old.kind IN ('health','checkpost','check','proof')
+				AND old.generation BETWEEN 20000101 AND 29991231 AND newer.generation BETWEEN 20000101 AND 29991231
+				AND old.generation<newer.generation)
+			OR (old.kind='summary' AND newer.id>old.id)))`, cid)
+	if err != nil {
+		return err
+	}
+	if archived.RowsAffected() > 0 {
+		if _, err := tx.Exec(ctx, `INSERT INTO cpbot.settings(cluster_id,key,value) VALUES($1,'jobs_archived',$2)
+			ON CONFLICT(cluster_id,key) DO UPDATE SET value=(settings.value::bigint+excluded.value::bigint)::text`,
+			cid, strconv.FormatInt(archived.RowsAffected(), 10)); err != nil {
+			return err
+		}
+	}
 	_, err = tx.Exec(ctx, `INSERT INTO cpbot.settings(cluster_id,key,value) VALUES($1,'last_check',$2)
 		ON CONFLICT (cluster_id,key) DO UPDATE SET value=excluded.value`, cid, day)
 	return err
@@ -197,12 +219,16 @@ func (w *Worker) ConfirmUncertain(ctx context.Context, cid, id, actor, message i
 		j := job{cid: cid, id: id}
 		var attemptGeneration *int64
 		var attemptPhoto bool
+		var deleted bool
+		var status string
 		err := tx.QueryRow(ctx, `SELECT j.kind,j.binding,j.teacher,j.review,j.generation,b.mode,b.chat_id,b.discussion,
-			p.message,p.generation,j.attempt_generation,j.attempt_photo FROM cpbot.jobs j
+			p.message,p.generation,j.attempt_generation,j.attempt_photo,t.deleted_at IS NOT NULL,coalesce(r.status,'') FROM cpbot.jobs j
 			JOIN cpbot.bindings b ON (b.cluster_id,b.id)=(j.cluster_id,j.binding)
+			LEFT JOIN cpbot.teachers t ON (t.cluster_id,t.id)=(j.cluster_id,j.teacher)
+			LEFT JOIN cpbot.reviews r ON (r.cluster_id,r.id)=(j.cluster_id,j.review)
 			LEFT JOIN cpbot.posts p ON (p.cluster_id,p.binding,p.teacher)=(j.cluster_id,j.binding,j.teacher)
 			WHERE (j.cluster_id,j.id)=($1,$2) AND j.state='uncertain' FOR UPDATE OF j`, cid, id).
-			Scan(&j.kind, &j.binding, &j.teacher, &j.review, &j.revision, &j.mode, &j.channel, &j.discussion, &j.post, &j.generation, &attemptGeneration, &attemptPhoto)
+			Scan(&j.kind, &j.binding, &j.teacher, &j.review, &j.revision, &j.mode, &j.channel, &j.discussion, &j.post, &j.generation, &attemptGeneration, &attemptPhoto, &deleted, &status)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return jobError("任务不在待核对状态")
 		}
@@ -217,10 +243,17 @@ func (w *Worker) ConfirmUncertain(ctx context.Context, cid, id, actor, message i
 		}
 		switch j.kind {
 		case "post", "checkpost", "summary":
-			if j.replica() != generation {
+			if j.replica() != generation && !deleted {
 				return jobError("专帖已换代，请核对旧讨论串后处理")
 			}
-			_, err = tx.Exec(ctx, `UPDATE cpbot.posts SET message=$4 WHERE (cluster_id,binding,teacher)=($1,$2,$3)`, j.cid, j.binding, j.teacher, message)
+			if j.replica() == generation {
+				_, err = tx.Exec(ctx, `UPDATE cpbot.posts SET message=$4 WHERE (cluster_id,binding,teacher)=($1,$2,$3)`, j.cid, j.binding, j.teacher, message)
+			}
+			if err == nil && deleted {
+				_, err = tx.Exec(ctx, `INSERT INTO cpbot.jobs(cluster_id,kind,binding,teacher,review,generation,target_message)
+					VALUES($1,'redactpost',$2,$3,0,$4,$5) ON CONFLICT(cluster_id,kind,binding,teacher,review,generation)
+					DO UPDATE SET state='pending',due=0,error='',target_message=excluded.target_message`, cid, j.binding, j.teacher, generation, message)
+			}
 		case "proof":
 			_, err = tx.Exec(ctx, `INSERT INTO cpbot.proof_publications (cluster_id,binding,review,generation,message,chat_id)
 				VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT (cluster_id,binding,review,generation) DO UPDATE
@@ -228,13 +261,35 @@ func (w *Worker) ConfirmUncertain(ctx context.Context, cid, id, actor, message i
 		case "comment", "check", "feed":
 			_, err = tx.Exec(ctx, `INSERT INTO cpbot.publications (cluster_id,binding,review,generation,message,chat_id,photo)
 				VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT (cluster_id,binding,review,generation) DO UPDATE
-				SET message=excluded.message,chat_id=excluded.chat_id`, cid, j.binding, j.review, generation, message, j.destination(), attemptPhoto)
+				SET message=excluded.message,chat_id=excluded.chat_id,photo=publications.photo OR excluded.photo`, cid, j.binding, j.review, generation, message, j.destination(), attemptPhoto)
 		}
 		if err != nil {
 			return err
 		}
 		if _, err := tx.Exec(ctx, `UPDATE cpbot.jobs SET state='done',error='' WHERE (cluster_id,id)=($1,$2)`, cid, id); err != nil {
 			return err
+		}
+		switch j.kind {
+		case "post", "checkpost", "summary", "comment", "check", "feed", "proof":
+			// The original request may have completed after an earlier cleanup.
+			// Reopen only this location, then reconcile against the current state.
+			kind := "withdraw"
+			if deleted || status == "trashed" {
+				kind = "redact"
+			}
+			if j.kind == "proof" {
+				kind += "proof"
+			}
+			if j.review != 0 {
+				if _, err := tx.Exec(ctx, `UPDATE cpbot.jobs SET state='pending',due=0,error=''
+					WHERE cluster_id=$1 AND binding=$2 AND review=$3 AND generation=$4 AND kind=$5
+					AND state IN ('done','superseded')`, cid, j.binding, j.review, generation, kind); err != nil {
+					return err
+				}
+			}
+			if err := EnqueueCleanup(ctx, tx, cid, j.teacher, j.review); err != nil {
+				return err
+			}
 		}
 		_, err = tx.Exec(ctx, `INSERT INTO cpbot.audit(cluster_id,actor,action,detail,created)
 			VALUES($1,$2,'登记发送结果',$3,extract(epoch from now()))`, cid, actor, strconv.FormatInt(id, 10))

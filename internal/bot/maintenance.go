@@ -16,7 +16,7 @@ func (b *Bot) cleanup(ctx context.Context, now time.Time) error {
 		LEFT JOIN cpbot.settings s ON (s.cluster_id,s.key)=(t.cluster_id,'teacher_trash_days')
 		WHERE t.deleted_at IS NOT NULL AND t.deleted_at <= $1-coalesce(s.value::integer,30)*86400
 		AND NOT EXISTS(SELECT 1 FROM cpbot.jobs j WHERE (j.cluster_id,j.teacher)=(t.cluster_id,t.id)
-		AND (j.kind IN ('redact','redactproof','redactpost') OR j.state IN ('sending','uncertain')) AND j.state NOT IN ('done','superseded'))`,
+		AND (j.kind IN ('redact','redactproof','redactpost','withdraw','withdrawproof') OR j.state IN ('sending','uncertain')) AND j.state NOT IN ('done','superseded'))`,
 		float64(now.UnixMicro())/1e6)
 	if err != nil {
 		return err
