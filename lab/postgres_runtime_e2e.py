@@ -118,7 +118,7 @@ def exercise_runtime(base, source, sql, dsn, image):
                               'can_promote_members': params['user_id'] == 712}
                 elif method == 'getChatMember':
                     result = {'status': 'administrator' if params['user_id'] == 99 or (params['user_id'] == 777 and params['chat_id'] == -1005001)
-                              else 'member' if params['user_id'] == 2 and params['chat_id'] == -1000101 else 'left',
+                              else 'member' if (params['chat_id'], params['user_id']) in ((-1000101, 2), (-1003001, 8677037631)) else 'left',
                               'can_post_messages': True, 'can_edit_messages': True}
                 elif method == 'getFile':
                     key = params['file_id']
@@ -305,13 +305,35 @@ def exercise_runtime(base, source, sql, dsn, image):
             start = submit_update({'message': {'chat': {'type': 'supergroup', 'id': -1003001},
                 'message_id': 98, 'from': {'id': 1}, 'date': 1760000100, 'text': '@customer'}})
             group_card = wait_for(lambda e: e['method'] == 'sendMessage' and e['params']['chat_id'] == -1003001, start)
-            assert '标签1' in group_card['params']['text']
+            assert re.fullmatch(
+                r'名称：客户\nID：6789123456789\n用户名：@customer\n是否在群：否\n'
+                r'查询时间：\d{4}-\d{2}-\d{2} \d{2}:\d{2}\n🏷️ 标签：标签1', group_card['params']['text'])
+            assert group_card['params']['reply_parameters']['message_id'] == 98
             link = group_card['params']['reply_markup']['inline_keyboard'][0][0]['url']
             panel_for(private('/start ' + link.split('start=')[1]), '发送要追加的标签')
             panel_for(private('新版标签'), '标签1、新版标签')
             assert sql('runtime', 'SELECT cluster_id,tags FROM cpbot.people WHERE user_id=6789123456789 ORDER BY cluster_id') == (
                 '1|标签1、新版标签\n2|标签2')
             assert sql('runtime', "SELECT count(*) FROM cpbot.history WHERE action='新增标签'") == '1'
+
+            # The member is in the lookup group but not in the configured target.
+            sql('runtime', "INSERT INTO cpbot.membership_targets VALUES(1,-1000101,'验收判定群'); "
+                "INSERT INTO cpbot.people(cluster_id,user_id,tags) VALUES(1,8677037631,'标签甲、标签乙')")
+            start = submit_update({'message': {'chat': {'type': 'supergroup', 'id': -1003001},
+                'message_id': 99, 'from': {'id': 1}, 'date': 1760000101, 'text': '@unseen_customer',
+                'forward_origin': {'type': 'user', 'date': 1760000000, 'sender_user': {
+                    'id': 8677037631, 'first_name': '这事不好说', 'last_name': '这事不好说'}}}})
+            forwarded = wait_for(lambda e: e['method'] == 'sendMessage' and e['params'].get('text', '').startswith(
+                '名称：这事不好说'), start)
+            assert re.fullmatch(
+                r'名称：这事不好说 这事不好说\nID：8677037631\n用户名：未知\n是否在群：否\n'
+                r'查询时间：\d{4}-\d{2}-\d{2} \d{2}:\d{2}\n🏷️ 标签：标签甲，标签乙', forwarded['params']['text'])
+            unknown = wait_for(lambda e: e['method'] == 'sendMessage' and e['params'].get('text', '').startswith(
+                '名称：未知\nID：未知\n用户名：@unseen_customer'), start)
+            assert re.fullmatch(
+                r'名称：未知\nID：未知\n用户名：@unseen_customer\n是否在群：无法确认\n'
+                r'查询时间：\d{4}-\d{2}-\d{2} \d{2}:\d{2}\n🏷️ 标签：无', unknown['params']['text'])
+            sql('runtime', 'DELETE FROM cpbot.membership_targets WHERE cluster_id=1')
             selector = panel_for(private('/admin'), '选择要管理的集群')
             start, _ = click(selector, '1')
             admin = panel_for(start, '管理后台')
@@ -670,6 +692,7 @@ def exercise_runtime(base, source, sql, dsn, image):
                     'saved_username_with_empty_identity', 'observed_username_takes_precedence',
                     'overlong_caption_preserves_draft', 'optional_proof_removal_and_plain_publication',
                     'mini_app_entry_and_existing_directory', 'my_reviews_and_teacher_directory',
+                    'group_lookup_six_line_card_with_current_or_configured_group',
                     'group_lookup_tag_deep_link_and_cluster_isolation',
                     'pause_queue_and_bulk_teacher_identity', 'admin_registers_username_without_rebinding',
                     'default_buttons_on_thread_and_feed_photo_and_text', 'button_config_edits_existing_thread_and_feed_posts',

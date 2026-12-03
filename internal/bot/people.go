@@ -308,7 +308,33 @@ func (b *Bot) lookupMessage(ctx context.Context, msg telegram.Message, state pan
 	return pgstore.UserError("请发送客户 ID、@用户名，或转发目标消息。")
 }
 
-func (b *Bot) card(ctx context.Context, cid int64, p person, chat int64) (string, error) {
+func (b *Bot) membershipTarget(ctx context.Context, cid int64) (telegram.Chat, error) {
+	var target telegram.Chat
+	err := b.db.QueryRow(ctx, `SELECT chat_id,title FROM cpbot.membership_targets WHERE cluster_id=$1`, cid).Scan(&target.ID, &target.Title)
+	return target, err
+}
+
+func (b *Bot) refreshMembership(ctx context.Context, cid int64, p person, chat telegram.Chat, requireAdmin bool) (*bool, time.Time, error) {
+	if p.User == nil {
+		return nil, time.Now(), nil
+	}
+	if requireAdmin {
+		bot, err := b.chatMember(ctx, chat.ID, b.me.ID)
+		if err != nil || !bot.admin() {
+			return nil, time.Now(), nil
+		}
+	}
+	member, err := b.chatMember(ctx, chat.ID, *p.User)
+	now := time.Now()
+	present := member.presentState()
+	if err != nil || present == nil {
+		return nil, now, nil
+	}
+	err = saveMembership(ctx, b.db, cid, p.ID, chat, *present, float64(now.UnixMicro())/1e6, nil)
+	return present, now, err
+}
+
+func (b *Bot) card(ctx context.Context, cid int64, p person) (string, error) {
 	name, username, user, tags := p.Name, "未知 / 未设置", "待识别", p.Tags
 	if name == "" {
 		name = "未知"
@@ -323,25 +349,18 @@ func (b *Bot) card(ctx context.Context, cid int64, p person, chat int64) (string
 		user = strconv.FormatInt(*p.User, 10)
 	}
 	text := fmt.Sprintf("档案编号：%d\n👤 当前名称：%s\nTelegram ID：%s\n用户名：%s\n🏷 群标签：%s", p.ID, name, user, username, tags)
-	var target telegram.Chat
-	err := b.db.QueryRow(ctx, `SELECT chat_id,title FROM cpbot.membership_targets WHERE cluster_id=$1`, cid).Scan(&target.ID, &target.Title)
+	target, err := b.membershipTarget(ctx, cid)
 	if err == nil {
 		prefix := fmt.Sprintf("\n\n🎯 判定群：%s（%d）\n", target.Title, target.ID)
 		if p.User == nil {
 			return text + prefix + "是否在群：无法确认（尚未识别用户数字 ID）", nil
 		}
-		bot, err := b.chatMember(ctx, target.ID, b.me.ID)
-		if err != nil || !bot.admin() {
-			return text + prefix + "是否在群：暂时无法确认", nil
-		}
-		member, err := b.chatMember(ctx, target.ID, *p.User)
-		present := member.presentState()
-		if err != nil || present == nil {
-			return text + prefix + "是否在群：暂时无法确认", nil
-		}
-		now := time.Now()
-		if err := saveMembership(ctx, b.db, cid, p.ID, target, *present, float64(now.UnixMicro())/1e6, nil); err != nil {
+		present, now, err := b.refreshMembership(ctx, cid, p, target, true)
+		if err != nil {
 			return "", err
+		}
+		if present == nil {
+			return text + prefix + "是否在群：暂时无法确认", nil
 		}
 		var joined *float64
 		err = b.db.QueryRow(ctx, `SELECT joined FROM cpbot.memberships WHERE (cluster_id,person,chat_id)=($1,$2,$3)`, cid, p.ID, target.ID).Scan(&joined)
@@ -351,7 +370,7 @@ func (b *Bot) card(ctx context.Context, cid int64, p person, chat int64) (string
 		return "", err
 	}
 	rows, err := b.db.Query(ctx, `SELECT title,joined,present,observed FROM cpbot.memberships WHERE (cluster_id,person)=($1,$2)
-		AND ($3=0 OR chat_id=$3) ORDER BY observed DESC LIMIT 8`, cid, p.ID, chat)
+		ORDER BY observed DESC LIMIT 8`, cid, p.ID)
 	if err != nil {
 		return "", err
 	}
@@ -395,7 +414,7 @@ func yesNo(value bool) string {
 }
 
 func (b *Bot) personPanel(ctx context.Context, user int64, state panel, p person, notice string) error {
-	card, err := b.card(ctx, state.cluster, p, 0)
+	card, err := b.card(ctx, state.cluster, p)
 	if err != nil {
 		return err
 	}

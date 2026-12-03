@@ -68,15 +68,7 @@ func (b *Bot) groupMessage(ctx context.Context, msg telegram.Message, edited boo
 		if p.ID == 0 || !b.shouldReply(msg.Chat.ID, p.ID) {
 			continue
 		}
-		if !targetGroup && p.User != nil {
-			member, err := b.chatMember(ctx, msg.Chat.ID, *p.User)
-			if err == nil && member.presentState() != nil {
-				if err := saveMembership(ctx, b.db, cid, p.ID, msg.Chat, *member.presentState(), float64(time.Now().Unix()), nil); err != nil {
-					return err
-				}
-			}
-		}
-		card, err := b.card(ctx, cid, p, msg.Chat.ID)
+		card, err := b.groupLookupCard(ctx, cid, p, msg.Chat)
 		if err != nil {
 			return err
 		}
@@ -86,12 +78,63 @@ func (b *Bot) groupMessage(ctx context.Context, msg telegram.Message, edited boo
 		link := fmt.Sprintf("https://t.me/%s?start=c%d_", b.me.Username, cid)
 		buttons := [][]telegram.Params{{{"text": "新增标签", "url": fmt.Sprintf("%sedit_%d", link, p.ID)},
 			{"text": "删除标签", "url": fmt.Sprintf("%sdelete_%d", link, p.ID)}}}
-		if err := b.api.Call(ctx, "sendMessage", telegram.Params{"chat_id": msg.Chat.ID, "text": card + "\n\n以上为查询时的资料，更新后请重新查询。",
+		if err := b.api.Call(ctx, "sendMessage", telegram.Params{"chat_id": msg.Chat.ID, "text": card,
 			"reply_markup": telegram.Params{"inline_keyboard": buttons}, "reply_parameters": telegram.Params{"message_id": msg.ID, "allow_sending_without_reply": true}}, nil); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func (b *Bot) groupLookupCard(ctx context.Context, cid int64, p person, chat telegram.Chat) (string, error) {
+	target, err := b.membershipTarget(ctx, cid)
+	configured := err == nil
+	if errors.Is(err, pgx.ErrNoRows) {
+		target = chat
+	} else if err != nil {
+		return "", err
+	}
+	if configured && target.ID != chat.ID {
+		if _, _, err := b.refreshMembership(ctx, cid, p, chat, false); err != nil {
+			return "", err
+		}
+	}
+	present, now, err := b.refreshMembership(ctx, cid, p, target, configured)
+	if err != nil {
+		return "", err
+	}
+	status := "未知"
+	if present != nil {
+		status = yesNo(*present)
+	} else if configured {
+		status = "无法确认"
+	} else {
+		var observed *int
+		err := b.db.QueryRow(ctx, `SELECT present FROM cpbot.memberships WHERE (cluster_id,person,chat_id)=($1,$2,$3)`,
+			cid, p.ID, chat.ID).Scan(&observed)
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return "", err
+		}
+		if observed != nil {
+			status = yesNo(*observed == 1)
+		}
+	}
+
+	name, id, username, tags := p.Name, "未知", "未知", strings.ReplaceAll(p.Tags, "、", "，")
+	if name == "" {
+		name = "未知"
+	}
+	if p.User != nil {
+		id = fmt.Sprint(*p.User)
+	}
+	if p.Username != nil {
+		username = "@" + *p.Username
+	}
+	if tags == "" {
+		tags = "无"
+	}
+	return fmt.Sprintf("名称：%s\nID：%s\n用户名：%s\n是否在群：%s\n查询时间：%s\n🏷️ 标签：%s",
+		name, id, username, status, now.In(shanghai).Format("2006-01-02 15:04"), tags), nil
 }
 
 func (b *Bot) shouldReply(chat, person int64) bool {
