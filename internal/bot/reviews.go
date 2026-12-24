@@ -17,21 +17,20 @@ import (
 )
 
 type panel struct {
-	backup     *pendingBackup
-	batch      []teacherEntry
-	batchUntil time.Time
-	version    string
-	until      time.Time
-	message    int64
-	cluster    int64
-	actions    map[string]string
-	input      string
-	mode       string
-	object     int64
-	versionID  int64
-	search     string
-	page       int
-	submitted  string
+	backup    *pendingBackup
+	teacher   *teacherEntry
+	version   string
+	until     time.Time
+	message   int64
+	cluster   int64
+	actions   map[string]string
+	input     string
+	mode      string
+	object    int64
+	versionID int64
+	search    string
+	page      int
+	submitted string
 }
 
 type choice struct{ label, action string }

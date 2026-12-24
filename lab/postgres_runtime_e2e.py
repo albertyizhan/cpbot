@@ -343,19 +343,57 @@ def exercise_runtime(base, source, sql, dsn, image):
             jobs = panel_for(start, '已暂停')
             start, _ = click(jobs, '返回')
             admin = panel_for(start, '管理后台')
-            start, _ = click(admin, '📥 批量导入老师')
-            panel_for(start, '每行一位')
-            batch = panel_for(private('新增甲 @waitingteacher\n新增乙 88888'), '共 2 位')
-            start, _ = click(batch, '确认导入')
-            admin = panel_for(start, '已导入 2 位老师')
+            assert all(button['text'] != '📥 批量导入老师'
+                       for row in admin['params']['reply_markup']['inline_keyboard'] for button in row)
+            start, _ = click(admin, '➕ 添加老师')
+            panel_for(start, '请发送一位老师')
+            panel_for(private('新增甲\n新增乙'), '老师名称需要')
+            prompt = panel_for(private('取消老师'), '👱‍♀️艺名：取消老师')
+            assert sql('runtime', "SELECT count(*) FROM cpbot.teachers WHERE name='取消老师'") == '0'
+            start, _ = click(prompt, '取消 / 返回')
+            panel_for(start, '请发送一位老师')
+            prompt = panel_for(private('新增甲'), '👱‍♀️艺名：新增甲')
+            panel_for(private('地区：香港\n联系：@waitingteacher\n双向：是'), '请填写“价格”')
+            panel_for(private('艺名：其他老师\n地区：香港\n联系：@waitingteacher\n双向：是\n价格：1000'), '艺名须与上一步')
+            panel_for(private('地区：香港\n地区：九龙\n联系：@waitingteacher\n双向：是\n价格：1000'), '重复')
+            panel_for(private('地区：' + '长' * 1500), '最多 1500 字')
+            assert sql('runtime', "SELECT count(*) FROM cpbot.teachers WHERE name IN ('新增甲','新增乙','取消老师')") == '0'
+            profile_a = '👱‍♀️艺名：新增甲\n\n📫地区：香港 <九龙>\n\n💌联系：https://example.invalid/a;b?x=1&y=2\n@waitingteacher\n\n🪅双向；是\n\n💲价格：1000'
+            admin = panel_for(private(profile_a), '老师已添加')
+            assert sql('runtime', "SELECT region,contact,bidirectional,price FROM cpbot.teachers WHERE name='新增甲'") == (
+                '香港 <九龙>|https://example.invalid/a;b?x=1&y=2\n@waitingteacher|是|1000')
+            # Contact text is independent of the optional teacher account binding.
+            assert sql('runtime', "SELECT user_id IS NULL AND username IS NULL FROM cpbot.teachers WHERE name='新增甲'") == 't'
+            start, _ = click(admin, '➕ 添加老师')
+            panel_for(start, '请发送一位老师')
+            panel_for(private('新增甲'), '此老师名称已经存在')
+            panel_for(private('新增乙'), '👱‍♀️艺名：新增乙')
+            profile_b = '地区:九龙\n联系:@new_teacher_b\n双向:未提供\n价格:2000'
+            admin = panel_for(private(profile_b), '老师已添加')
+            start, _ = click(admin, '👩‍🏫 老师列表')
+            roster = panel_for(start, '老师列表')
+            teacher_a = next(button['text'] for row in roster['params']['reply_markup']['inline_keyboard']
+                             for button in row if button['text'].startswith('新增甲 · #'))
+            start, _ = click(roster, teacher_a)
+            detail = panel_for(start, '车评用户名：暂无')
+            start, _ = click(detail, '登记用户名')
+            panel_for(start, '发送老师的 Telegram @用户名')
+            detail = panel_for(private('@waitingteacher'), '等待识别 @waitingteacher')
             panel_for(private('/start', user=99991, **{'from': {'id': 99991, 'username': 'waitingteacher'}}), '车评主菜单', user=99991)
             assert sql('runtime', "SELECT user_id FROM cpbot.teachers WHERE name='新增甲'") == '99991'
-            start, _ = click(admin, '👩‍🏫 老师列表')
+            start, _ = click(detail, '返回老师列表')
             roster = panel_for(start, '老师列表')
             new_teacher = next(button['text'] for row in roster['params']['reply_markup']['inline_keyboard']
                                for button in row if button['text'].startswith('新增乙 · #'))
             start, _ = click(roster, new_teacher)
             detail = panel_for(start, '车评用户名：暂无')
+            start, _ = click(detail, '修改资料')
+            panel_for(start, '👱‍♀️艺名：新增乙')
+            detail = panel_for(private(profile_b.replace('2000', '2500')), '老师资料已保存')
+            assert '💲价格：2500' in detail['params']['text']
+            start, _ = click(detail, '绑定本人账号（可选）')
+            panel_for(start, '发送老师的 Telegram 数字 ID')
+            detail = panel_for(private('88888'), '老师资料已保存')
             binding = next(line for line in detail['params']['text'].splitlines() if line.startswith('已绑定本人账号'))
             start, _ = click(detail, '登记用户名')
             panel_for(start, '发送老师的 Telegram @用户名')
@@ -381,6 +419,12 @@ def exercise_runtime(base, source, sql, dsn, image):
             jobs = panel_for(start, '发布任务')
             resume, _ = click(jobs, '继续任务')
             jobs = panel_for(resume, '发布任务')
+            tid_b = int(sql('runtime', "SELECT id FROM cpbot.teachers WHERE name='新增乙'"))
+            post_b = wait_for(lambda e: e['method'] == 'sendMessage' and e['params'].get('chat_id') == -1000001
+                              and '👱‍♀️艺名：新增乙' in e['params'].get('text', ''), resume)
+            assert post_b['params']['text'].endswith(
+                f'💲价格：2500\n\n【综合评分】暂无\n✍️ <a href="https://t.me/review_bot?start=c1_review_{tid_b}">给这位老师写评价</a>')
+            assert post_b['params']['reply_markup'] == {'inline_keyboard': []}
             published = [(2, public), (2, feed)]
             published.extend((plain_review_id, plain) for plain in plain_deliveries)
             for review_id, delivery in published:
@@ -393,6 +437,7 @@ def exercise_runtime(base, source, sql, dsn, image):
                 ]]
             start, _ = click(jobs, '返回')
             admin = panel_for(start, '管理后台')
+            panel_for(private(f'/start c1_review_{tid_b}', user=2), '【老师】：新增乙', user=2)
             start, _ = click(admin, '🛠 车评处理')
             panel_for(start, '发送要处理的车评编号')
             detail = panel_for(private('2'), '车评 #2')
@@ -494,6 +539,9 @@ def exercise_runtime(base, source, sql, dsn, image):
             assert sum(row.get('photo', False) for row in exported['tables']['publications']) == 2
             assert exported['admin_policy'] == expected_policy
             assert exported['teacher_trash_days'] == 73
+            exported_teacher = next(row for row in exported['tables']['teachers'] if row['name'] == '新增乙')
+            assert [exported_teacher[key] for key in ('region', 'contact', 'bidirectional', 'price')] == [
+                '九龙', '@new_teacher_b', '未提供', '2500']
             text_attempt = next(row for row in exported['tables']['jobs'] if row['generation'] == 20261129)
             assert text_attempt['attempt_generation'] == 7 and not text_attempt.get('attempt_photo', False)
             (base/'export.json').write_bytes(docs[0])
@@ -570,7 +618,11 @@ def exercise_runtime(base, source, sql, dsn, image):
             panel_for(private('/admin', user=555), '当前没有可管理的集群', user=555)
 
             # Old JSON has no new settings or cleanup target column. Preserve current values.
+            assert sql('runtime', "SELECT price FROM cpbot.teachers WHERE name='新增乙'") == '2500'
             legacy = {k: v for k, v in exported.items() if k not in ('admin_policy', 'teacher_trash_days')}
+            for row in legacy['tables']['teachers']:
+                for field in ('region', 'contact', 'bidirectional', 'price'):
+                    row.pop(field, None)
             for row in legacy['tables']['jobs']:
                 row.pop('target_message', None)
             files['legacy.json'] = json.dumps(legacy).encode()
@@ -585,6 +637,8 @@ def exercise_runtime(base, source, sql, dsn, image):
             assert sql('runtime', "SELECT value FROM cpbot.settings WHERE (cluster_id,key)=(1,'teacher_trash_days')") == '19'
             assert json.loads(sql('runtime', "SELECT value FROM cpbot.settings WHERE (cluster_id,key)=(1,'admin_policy')")) == expected_policy
             assert len(list((Path(source).parent/'recovery').glob('before-import-*.json'))) == 2
+
+            assert sql('runtime', "SELECT region IS NULL AND contact IS NULL AND bidirectional IS NULL AND price IS NULL FROM cpbot.teachers WHERE name='新增乙'") == 't'
 
             # Delete a teacher while a feed photo result is unknown. Purge is
             # denied both before confirmation and before the new cleanup runs.
@@ -694,7 +748,8 @@ def exercise_runtime(base, source, sql, dsn, image):
                     'mini_app_entry_and_existing_directory', 'my_reviews_and_teacher_directory',
                     'group_lookup_six_line_card_with_current_or_configured_group',
                     'group_lookup_tag_deep_link_and_cluster_isolation',
-                    'pause_queue_and_bulk_teacher_identity', 'admin_registers_username_without_rebinding',
+                    'single_teacher_name_then_profile_with_validation_and_cancellation',
+                    'teacher_profile_edit_and_optional_identity_binding', 'teacher_profile_backup_roundtrip_and_legacy_defaults', 'admin_registers_username_without_rebinding',
                     'default_buttons_on_thread_and_feed_photo_and_text', 'button_config_edits_existing_thread_and_feed_posts',
                     'review_correction_via_admin_menu', 'withdrawal_via_admin_menu_clears_thread_and_feed',
                     'backup_and_restore_preserve_photo_format', 'backup_preserves_admin_policy_and_trash_days',

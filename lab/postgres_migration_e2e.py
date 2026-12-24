@@ -350,7 +350,7 @@ def main():
             if os.environ.get('CPBOT_E2E_SCOPE') != 'publish':
                 migrate('runtime', source)
                 # Exercise starting from the schema used by an already-running installation.
-                sql('runtime', 'ALTER TABLE cpbot.publications DROP COLUMN photo; ALTER TABLE cpbot.jobs DROP COLUMN attempt_photo')
+                sql('runtime', 'ALTER TABLE cpbot.publications DROP COLUMN photo; ALTER TABLE cpbot.jobs DROP COLUMN attempt_photo; ALTER TABLE cpbot.teachers DROP COLUMN region; ALTER TABLE cpbot.teachers DROP COLUMN contact; ALTER TABLE cpbot.teachers DROP COLUMN bidirectional; ALTER TABLE cpbot.teachers DROP COLUMN price')
                 runtime_checks = exercise_runtime(base, source, sql, dsn('runtime'), JPEG)
 
                 server_checks = exercise_server(base, source, executable, pg_bin, environment, command, sql, dsn('runtime'))

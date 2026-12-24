@@ -42,7 +42,14 @@ func Upgrade(ctx context.Context, db *pgx.Conn) error {
 				return err
 			}
 		}
-		_, err := tx.Exec(ctx, cleanupJobs)
+		if _, err := tx.Exec(ctx, cleanupJobs); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, `ALTER TABLE cpbot.teachers
+			ADD COLUMN IF NOT EXISTS region text,
+			ADD COLUMN IF NOT EXISTS contact text,
+			ADD COLUMN IF NOT EXISTS bidirectional text,
+			ADD COLUMN IF NOT EXISTS price text`)
 		return err
 	})
 }

@@ -237,13 +237,13 @@ func (w *Worker) sendPost(ctx context.Context, j job) (delivery, error) {
 		return delivery{}, jobError("缺少老师专帖记录")
 	}
 	var name string
-	var count int64
+	var profile teacherprofile.Profile
 	var average *float64
 	var deleted bool
-	err := w.db.QueryRow(ctx, `SELECT t.name,count(r.id),avg((r.data->>'综合')::double precision),t.deleted_at IS NOT NULL
+	err := w.db.QueryRow(ctx, `SELECT t.name,coalesce(t.region,''),coalesce(t.contact,''),coalesce(t.bidirectional,''),coalesce(t.price,''),avg((r.data->>'综合')::double precision),t.deleted_at IS NOT NULL
 		FROM cpbot.teachers t LEFT JOIN cpbot.reviews r
 		ON (t.cluster_id,t.id)=(r.cluster_id,r.teacher) AND r.status='accepted'
-		WHERE (t.cluster_id,t.id)=($1,$2) GROUP BY t.name,t.deleted_at`, j.cid, j.teacher).Scan(&name, &count, &average, &deleted)
+		WHERE (t.cluster_id,t.id)=($1,$2) GROUP BY t.cluster_id,t.id`, j.cid, j.teacher).Scan(&name, &profile.Region, &profile.Contact, &profile.Bidirectional, &profile.Price, &average, &deleted)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return delivery{}, jobError("老师不存在")
 	}
@@ -257,8 +257,8 @@ func (w *Worker) sendPost(ctx context.Context, j job) (delivery, error) {
 	if average != nil {
 		score = fmt.Sprintf("%.1f / 10", *average)
 	}
-	text := fmt.Sprintf("【老师】：%s\n【综合评分】：%s\n【有效评价】：%d\n\n历史评价请查看本帖评论区。\n\n✍️ <a href=\"%s\">给这位老师写评价</a>",
-		html.EscapeString(name), score, count, w.reviewLink(j))
+	text := fmt.Sprintf("%s\n\n【综合评分】%s\n✍️ <a href=\"%s\">给这位老师写评价</a>",
+		html.EscapeString(profile.Text(name)), score, w.reviewLink(j))
 	params := telegram.Params{"chat_id": j.channel, "text": text, "parse_mode": "HTML",
 		"reply_markup": emptyKeyboard(), "link_preview_options": telegram.Params{"is_disabled": true}}
 	if j.post != nil {

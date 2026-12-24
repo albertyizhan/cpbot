@@ -86,6 +86,10 @@ CREATE TABLE teachers (
     name text NOT NULL,
     user_id bigint,
     username text,
+    region text,
+    contact text,
+    bidirectional text,
+    price text,
     deleted_at double precision,
     PRIMARY KEY (cluster_id, id),
     UNIQUE (cluster_id, user_id)

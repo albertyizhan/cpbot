@@ -107,12 +107,21 @@ def exercise(base, source, command, sql, dsn):
         assert q("SELECT state,error FROM cpbot.jobs WHERE (cluster_id,binding,kind)=(1,100,'proof')") == (
             'done|独立证明补发已取消')
 
+        q("UPDATE cpbot.teachers SET region='香港 <九龙>',contact='https://example.invalid/a;b?x=1&y=2',"
+          "bidirectional='是',price='1000' WHERE (cluster_id,id)=(1,1)")
         q("INSERT INTO cpbot.jobs(cluster_id,kind,binding,teacher,generation) VALUES(1,'checkpost',1,1,20261125)")
         drive(timed('tick', 16), expected=[failure('editMessageText', 400, 'Bad Request: message to edit not found')])
         assert q('SELECT message,root,generation FROM cpbot.posts ORDER BY cluster_id') == '||2\n20|30|1'
         assert q("SELECT state FROM cpbot.jobs WHERE cluster_id=1 AND kind='checkpost'") == 'superseded'
         _, calls = drive(timed('tick', 18), timed('tick', 20), expected=[success('sendMessage', {'message_id': 101})])
         assert calls[0]['params']['chat_id'] == -1000001 and 'start=c1_review_1' in calls[0]['params']['text']
+        summary = calls[0]['params']
+        assert summary['parse_mode'] == 'HTML'
+        assert summary['text'] == ('👱‍♀️艺名：老师1\n\n📫地区：香港 &lt;九龙&gt;\n\n'
+            '💌联系：https://example.invalid/a;b?x=1&amp;y=2\n\n🪅双向；是\n\n💲价格：1000\n\n'
+            '【综合评分】8.0 / 10\n✍️ <a href="https://t.me/review_bot?start=c1_review_1">给这位老师写评价</a>')
+        assert summary['reply_markup'] == {'inline_keyboard': []}
+
         assert q('SELECT count(*) FROM cpbot.publications WHERE cluster_id=1 AND generation=2') == '0'
         assert q("SELECT error FROM cpbot.jobs WHERE cluster_id=1 AND kind='comment' AND generation=2") == '等待频道自动转发到讨论组'
 
@@ -317,7 +326,7 @@ def exercise(base, source, command, sql, dsn):
         drive(timed('tick', 16 * 86400 + 12), expected=[success('editMessageText', True)])
         assert q("SELECT state FROM cpbot.jobs WHERE (cluster_id,kind,generation)=(2,'checkpost',20261231)") == 'done'
 
-        return ['pending_proof_no_blind_retry', 'admin_remote_id_registration', 'replica_rebuild',
+        return ['teacher_profile_summary_format_html_escape_and_inline_review_link', 'pending_proof_no_blind_retry', 'admin_remote_id_registration', 'replica_rebuild',
                 'automatic_forward_wait_and_mapping', 'thread_photo_comment_markup', 'single_multipart_photo_and_caption',
                 'telegram_429_and_global_pacing', 'telegram_502_uncertain', 'admin_confirmation_preserves_photo_type',
                 'nightly_once_per_day', 'paused_cluster_excluded', 'withdrawn_proof_replaced', 'invalid_binding_blocked',

@@ -22,6 +22,7 @@ type teacherEntry struct {
 	Name     string
 	User     *int64
 	Username *string
+	Profile  teacherprofile.Profile
 }
 
 func (b *Bot) teacherAdminAction(ctx context.Context, uid int64, state panel, kind, arg string) (bool, error) {
@@ -31,23 +32,20 @@ func (b *Bot) teacherAdminAction(ctx context.Context, uid int64, state panel, ki
 		return true, b.adminTeachers(ctx, uid, state, int(id), kind == "admin.trash")
 	case "admin.teacher":
 		return true, b.teacherDetail(ctx, uid, state, id, "")
-	case "admin.teachernew":
-		return true, b.promptAdmin(ctx, uid, state, kind, "发送老师名称即可（1～80 字）。本人账号可在详情另行绑定。", "admin")
-	case "admin.teacherbatch":
-		state.batch = nil
-		return true, b.promptAdmin(ctx, uid, state, kind, "每行一位，最多 100 位。格式为「姓名 @用户名 数字ID」，后两项可省略。确认预览后才保存。", "admin")
-	case "admin.batchpage":
-		return true, b.batchPanel(ctx, uid, state, int(id))
-	case "admin.batchsave":
-		if len(state.batch) == 0 || time.Now().After(state.batchUntil) {
-			return true, pgstore.UserError("预览已过期，请重新发送名单。")
-		}
-		entries := state.batch
-		if err := b.addTeachers(ctx, state.cluster, uid, entries, true); err != nil {
+	case "admin.teachernew", "admin.teacherbatch":
+		state.teacher = nil
+		return true, b.promptAdmin(ctx, uid, state, "admin.teachernew", "请发送一位老师的名称（1～80 字）。下一步填写地区、联系、双向和价格。", "admin")
+	case "admin.tprofile":
+		var name string
+		if err := b.db.QueryRow(ctx, `SELECT name FROM cpbot.teachers WHERE (cluster_id,id)=($1,$2) AND deleted_at IS NULL`, state.cluster, id).Scan(&name); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return true, pgstore.UserError("老师不存在或已进入回收站。")
+			}
 			return true, err
 		}
-		state.batch = nil
-		return true, b.adminPanel(ctx, uid, state, fmt.Sprintf("已导入 %d 位老师。", len(entries)))
+		state.object = id
+		state.teacher = &teacherEntry{Name: name}
+		return true, b.promptAdmin(ctx, uid, state, "admin.tprofile", teacherProfilePrompt(name), fmt.Sprintf("admin.teacher:%d", id))
 	case "admin.trashdays":
 		return true, b.promptAdmin(ctx, uid, state, kind, "请发送保留天数（1～3650）。", "admin.trash:0")
 	case "admin.trename", "admin.tbind", "admin.tusername":
@@ -84,21 +82,49 @@ func (b *Bot) teacherAdminAction(ctx context.Context, uid int64, state panel, ki
 func (b *Bot) teacherAdminInput(ctx context.Context, uid int64, state panel, text string) (bool, error) {
 	switch state.input {
 	case "admin.teachernew":
-		if err := b.addTeachers(ctx, state.cluster, uid, []teacherEntry{{Name: text}}, false); err != nil {
+		entry := teacherEntry{Name: text}
+		if err := validateNewTeacher(ctx, b.db, state.cluster, entry.Name); err != nil {
 			return true, err
 		}
-		return true, b.adminPanel(ctx, uid, state, "老师已添加。")
-	case "admin.teacherbatch":
-		list, err := parseTeacherBatch(text)
+		state.teacher = &entry
+		return true, b.promptAdmin(ctx, uid, state, "admin.teacherprofile", teacherProfilePrompt(text), "admin.teachernew")
+	case "admin.teacherprofile", "admin.tprofile":
+		if state.teacher == nil {
+			return true, pgstore.UserError("请重新进入添加老师或修改资料。")
+		}
+		profile, err := teacherprofile.Parse(text, state.teacher.Name)
 		if err != nil {
+			return true, pgstore.UserError(err.Error())
+		}
+		if state.input == "admin.tprofile" {
+			err = pgx.BeginFunc(ctx, b.db, func(tx pgx.Tx) error {
+				tag, err := tx.Exec(ctx, `UPDATE cpbot.teachers SET region=$3,contact=$4,bidirectional=$5,price=$6
+					WHERE (cluster_id,id)=($1,$2) AND deleted_at IS NULL`, state.cluster, state.object,
+					profile.Region, profile.Contact, profile.Bidirectional, profile.Price)
+				if err != nil {
+					return err
+				}
+				if tag.RowsAffected() != 1 {
+					return pgstore.UserError("老师不存在或已进入回收站。")
+				}
+				if err := queueTeacherSummary(ctx, tx, state.cluster, state.object); err != nil {
+					return err
+				}
+				return logAction(ctx, tx, state.cluster, uid, "修改老师资料", state.object)
+			})
+			if err != nil {
+				return true, err
+			}
+			state.teacher = nil
+			return true, b.teacherDetail(ctx, uid, state, state.object, "老师资料已保存。")
+		}
+		entry := *state.teacher
+		entry.Profile = profile
+		if err := b.addTeacher(ctx, state.cluster, uid, entry); err != nil {
 			return true, err
 		}
-		if err = validateTeacherBatch(ctx, b.db, state.cluster, list); err != nil {
-			return true, err
-		}
-		state.batch = list
-		state.batchUntil = time.Now().Add(10 * time.Minute)
-		return true, b.batchPanel(ctx, uid, state, 0)
+		state.teacher = nil
+		return true, b.adminPanel(ctx, uid, state, "老师已添加。")
 	case "admin.trashdays":
 		days, err := strconv.Atoi(text)
 		if err != nil || days < 1 || days > 3650 {
@@ -159,16 +185,16 @@ func (b *Bot) teacherDetail(ctx context.Context, uid int64, state panel, id int6
 	var t teacherEntry
 	var deleted *float64
 	var handle string
-	err := b.db.QueryRow(ctx, `SELECT t.name,t.user_id,t.username,t.deleted_at,`+teacherprofile.Username+
+	err := b.db.QueryRow(ctx, `SELECT t.name,t.user_id,t.username,t.deleted_at,coalesce(t.region,''),coalesce(t.contact,''),coalesce(t.bidirectional,''),coalesce(t.price,''),`+teacherprofile.Username+
 		` FROM cpbot.teachers t`+teacherprofile.JoinPeople+`WHERE (t.cluster_id,t.id)=($1,$2)`, state.cluster, id).
-		Scan(&t.Name, &t.User, &t.Username, &deleted, &handle)
+		Scan(&t.Name, &t.User, &t.Username, &deleted, &t.Profile.Region, &t.Profile.Contact, &t.Profile.Bidirectional, &t.Profile.Price, &handle)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return pgstore.UserError("老师不存在。")
 	}
 	if err != nil {
 		return err
 	}
-	text := fmt.Sprintf("👩‍🏫 %s · #%d", t.Name, id)
+	text := fmt.Sprintf("%s\n\n编号：#%d", t.Profile.Text(t.Name), id)
 	if t.User != nil {
 		text += fmt.Sprintf("\n已绑定本人账号：%d", *t.User)
 	} else if t.Username != nil {
@@ -190,7 +216,7 @@ func (b *Bot) teacherDetail(ctx context.Context, uid int64, state panel, id int6
 		rows = [][]choice{{button("彻底删除", "admin.tpurge")}, {{"返回回收站", "admin.trash:0"}}}
 	} else {
 		rows = [][]choice{{button("修改名称", "admin.trename"), button("绑定本人账号（可选）", "admin.tbind")}}
-		rows = append(rows, []choice{button("登记用户名", "admin.tusername")})
+		rows = append(rows, []choice{button("修改资料", "admin.tprofile"), button("登记用户名", "admin.tusername")})
 		if t.User != nil || t.Username != nil {
 			rows = append(rows, []choice{button("解除本人绑定", "admin.tunbind")})
 		}
@@ -201,88 +227,19 @@ func (b *Bot) teacherDetail(ctx context.Context, uid int64, state panel, id int6
 }
 
 var teacherUsername = regexp.MustCompile(`^[a-z][a-z0-9_]{3,31}$`)
-var teacherSeparator = regexp.MustCompile(`[|｜+＋]`)
-var decimal = regexp.MustCompile(`^[0-9]+$`)
 
-func parseTeacherBatch(text string) ([]teacherEntry, error) {
-	var entries []teacherEntry
-	for line, raw := range strings.Split(text, "\n") {
-		raw = strings.TrimSpace(raw)
-		if raw == "" {
-			continue
-		}
-		var name string
-		var fields []string
-		if teacherSeparator.MatchString(raw) {
-			parts := teacherSeparator.Split(raw, -1)
-			if len(parts) > 3 {
-				return nil, pgstore.UserError(fmt.Sprintf("第 %d 行字段过多。", line+1))
-			}
-			name, fields = strings.TrimSpace(parts[0]), parts[1:]
-		} else {
-			parts := strings.Fields(raw)
-			end := len(parts)
-			for end > 1 && (strings.HasPrefix(parts[end-1], "@") || decimal.MatchString(parts[end-1])) {
-				end--
-			}
-			name, fields = strings.Join(parts[:end], " "), parts[end:]
-		}
-		entry := teacherEntry{Name: name}
-		for _, field := range fields {
-			field = strings.TrimSpace(field)
-			if field == "" {
-				continue
-			}
-			if decimal.MatchString(field) {
-				id, err := strconv.ParseInt(field, 10, 64)
-				if err != nil || id <= 0 || entry.User != nil {
-					return nil, pgstore.UserError(fmt.Sprintf("第 %d 行数字 ID 无效或重复。", line+1))
-				}
-				entry.User = &id
-			} else {
-				user := strings.ToLower(strings.TrimPrefix(field, "@"))
-				if !teacherUsername.MatchString(user) || entry.Username != nil {
-					return nil, pgstore.UserError(fmt.Sprintf("第 %d 行用户名无效或重复。", line+1))
-				}
-				entry.Username = &user
-			}
-		}
-		entries = append(entries, entry)
-	}
-	if len(entries) < 1 || len(entries) > 100 {
-		return nil, pgstore.UserError("每批请填写 1～100 位老师。")
-	}
-	return entries, nil
-}
-
-func validateTeacherBatch(ctx context.Context, db interface {
+func validateNewTeacher(ctx context.Context, db interface {
 	QueryRow(context.Context, string, ...any) pgx.Row
-}, cid int64, list []teacherEntry) error {
-	names := map[string]bool{}
-	users := map[int64]bool{}
-	usernames := map[string]bool{}
-	for i, entry := range list {
-		if err := validTeacherName(entry.Name); err != nil {
-			return err
-		}
-		if names[entry.Name] || entry.User != nil && users[*entry.User] || entry.Username != nil && usernames[*entry.Username] {
-			return pgstore.UserError(fmt.Sprintf("第 %d 位老师的名称或账号在本批中重复。", i+1))
-		}
-		var found bool
-		if err := db.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM cpbot.teachers WHERE cluster_id=$1
-			AND (name=$2 OR user_id=$3 OR lower(username COLLATE "C")=$4))`, cid, entry.Name, entry.User, entry.Username).Scan(&found); err != nil {
-			return err
-		}
-		if found {
-			return pgstore.UserError(fmt.Sprintf("第 %d 位老师的名称或账号已经存在。", i+1))
-		}
-		names[entry.Name] = true
-		if entry.User != nil {
-			users[*entry.User] = true
-		}
-		if entry.Username != nil {
-			usernames[*entry.Username] = true
-		}
+}, cid int64, name string) error {
+	if err := validTeacherName(name); err != nil {
+		return err
+	}
+	var found bool
+	if err := db.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM cpbot.teachers WHERE cluster_id=$1 AND name=$2)`, cid, name).Scan(&found); err != nil {
+		return err
+	}
+	if found {
+		return pgstore.UserError("此老师名称已经存在。")
 	}
 	return nil
 }
@@ -294,49 +251,21 @@ func validTeacherName(name string) error {
 	return nil
 }
 
-func (b *Bot) batchPanel(ctx context.Context, uid int64, state panel, page int) error {
-	if len(state.batch) == 0 || time.Now().After(state.batchUntil) {
-		return pgstore.UserError("预览已过期，请重新发送名单。")
-	}
-	page = min(max(0, page), (len(state.batch)-1)/8)
-	text := fmt.Sprintf("批量导入预览 · 共 %d 位 · 第 %d 页", len(state.batch), page+1)
-	for _, t := range state.batch[page*8 : min(len(state.batch), (page+1)*8)] {
-		text += "\n" + t.Name
-		if t.User != nil {
-			text += fmt.Sprintf(" · 绑定 %d", *t.User)
-		} else if t.Username != nil {
-			text += " · 等待识别 @" + *t.Username
-		}
-	}
-	buttons := navigation(page, len(state.batch) > (page+1)*8, "admin.batchpage:")
-	buttons = append(buttons, []choice{{"确认导入", "admin.batchsave"}, {"重新填写", "admin.teacherbatch"}}, []choice{{"取消", "admin"}})
-	state.input = ""
-	return b.show(ctx, uid, state, text, buttons)
-}
-
-func (b *Bot) addTeachers(ctx context.Context, cid, actor int64, list []teacherEntry, batch bool) error {
+func (b *Bot) addTeacher(ctx context.Context, cid, actor int64, entry teacherEntry) error {
 	return pgx.BeginFunc(ctx, b.db, func(tx pgx.Tx) error {
-		if batch {
-			if err := validateTeacherBatch(ctx, tx, cid, list); err != nil {
-				return err
-			}
+		if err := validateNewTeacher(ctx, tx, cid, entry.Name); err != nil {
+			return err
 		}
-		for _, entry := range list {
-			if err := validTeacherName(entry.Name); err != nil {
-				return err
-			}
-			var tid int64
-			if err := tx.QueryRow(ctx, `INSERT INTO cpbot.teachers(cluster_id,name,user_id,username) VALUES($1,$2,$3,$4) RETURNING id`, cid, entry.Name, entry.User, entry.Username).Scan(&tid); err != nil {
-				return err
-			}
-			if err := queueTeacherSummary(ctx, tx, cid, tid); err != nil {
-				return err
-			}
-			if err := logAction(ctx, tx, cid, actor, "保存老师", tid); err != nil {
-				return err
-			}
+		var tid int64
+		if err := tx.QueryRow(ctx, `INSERT INTO cpbot.teachers(cluster_id,name,region,contact,bidirectional,price)
+			VALUES($1,$2,$3,$4,$5,$6) RETURNING id`, cid, entry.Name,
+			entry.Profile.Region, entry.Profile.Contact, entry.Profile.Bidirectional, entry.Profile.Price).Scan(&tid); err != nil {
+			return err
 		}
-		return nil
+		if err := queueTeacherSummary(ctx, tx, cid, tid); err != nil {
+			return err
+		}
+		return logAction(ctx, tx, cid, actor, "保存老师", tid)
 	})
 }
 
@@ -496,4 +425,9 @@ func (b *Bot) purgeTeacher(ctx context.Context, uid, cid, id int64) error {
 		}
 		return logAction(ctx, tx, cid, uid, "彻底删除回收站老师", id)
 	})
+}
+
+func teacherProfilePrompt(name string) string {
+	return "请按以下格式发送这位老师的资料。每项都要填写，未知可填“未提供”，合计最多 1500 字。\n\n" +
+		(teacherprofile.Profile{}).Text(name)
 }

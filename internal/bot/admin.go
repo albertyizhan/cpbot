@@ -111,7 +111,7 @@ func (b *Bot) adminPanel(ctx context.Context, uid int64, state panel, notice str
 	rows := [][]choice{
 		{{"修改集群名称", "admin.rename"}, {"选择集群", "admin.pick:0"}},
 		{{"👩‍🏫 老师列表", "admin.teachers:0"}, {"➕ 添加老师", "admin.teachernew"}},
-		{{"📥 批量导入老师", "admin.teacherbatch"}, {"🗑 老师回收站", "admin.trash:0"}},
+		{{"🗑 老师回收站", "admin.trash:0"}},
 		{{"📣 频道 / 群绑定", "admin.bindings:0"}, {"成员资格来源", "admin.sources:0"}},
 		{{"🎯 在群判定目标", "admin.target"}, {"评论按钮", "admin.buttons"}},
 		{{"🔐 管理权限", "admin.permissions:0"}},
