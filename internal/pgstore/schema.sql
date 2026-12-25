@@ -91,6 +91,7 @@ CREATE TABLE teachers (
     bidirectional text,
     price text,
     profile_photos text[],
+    publish_profile_photos boolean NOT NULL DEFAULT false,
     deleted_at double precision,
     PRIMARY KEY (cluster_id, id),
     UNIQUE (cluster_id, user_id)

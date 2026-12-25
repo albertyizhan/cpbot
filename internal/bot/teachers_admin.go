@@ -19,6 +19,8 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 )
 
+const maxProfilePhotos = 50
+
 type teacherEntry struct {
 	Name     string
 	User     *int64
@@ -103,6 +105,9 @@ func (b *Bot) teacherAdminInput(ctx context.Context, uid int64, state panel, tex
 			return true, pgstore.UserError("请以照片形式发送图片。")
 		}
 		entry := *state.teacher
+		if len(entry.Photos) >= maxProfilePhotos {
+			return true, pgstore.UserError("每位老师最多可发布 50 张图片。请返回资料列表或清空后重新上传。")
+		}
 		entry.Photos = append(entry.Photos, photos[len(photos)-1].FileID)
 		state.teacher = &entry
 		return true, b.teacherPhotos(ctx, uid, state)
@@ -242,8 +247,8 @@ func (b *Bot) addTeacher(ctx context.Context, cid, actor int64, entry teacherEnt
 			return err
 		}
 		var tid int64
-		if err := tx.QueryRow(ctx, `INSERT INTO cpbot.teachers(cluster_id,name,region,contact,bidirectional,price,profile_photos)
-			VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING id`, cid, entry.Name,
+		if err := tx.QueryRow(ctx, `INSERT INTO cpbot.teachers(cluster_id,name,region,contact,bidirectional,price,profile_photos,publish_profile_photos)
+			VALUES($1,$2,$3,$4,$5,$6,$7,true) RETURNING id`, cid, entry.Name,
 			entry.Profile.Region, entry.Profile.Contact, entry.Profile.Bidirectional, entry.Profile.Price, entry.Photos).Scan(&tid); err != nil {
 			return err
 		}
@@ -413,6 +418,9 @@ func (b *Bot) purgeTeacher(ctx context.Context, uid, cid, id int64) error {
 }
 
 func (b *Bot) saveTeacherForm(ctx context.Context, uid int64, state panel) error {
+	if len(state.teacher.Photos) > maxProfilePhotos {
+		return pgstore.UserError("图片超过 50 张，请清空后重新上传。")
+	}
 	if state.object == 0 {
 		if err := b.addTeacher(ctx, state.cluster, uid, *state.teacher); err != nil {
 			return err
@@ -422,7 +430,7 @@ func (b *Bot) saveTeacherForm(ctx context.Context, uid int64, state panel) error
 	}
 	profile := state.teacher.Profile
 	err := pgx.BeginFunc(ctx, b.db, func(tx pgx.Tx) error {
-		tag, err := tx.Exec(ctx, `UPDATE cpbot.teachers SET region=$3,contact=$4,bidirectional=$5,price=$6,profile_photos=$7
+		tag, err := tx.Exec(ctx, `UPDATE cpbot.teachers SET region=$3,contact=$4,bidirectional=$5,price=$6,profile_photos=$7,publish_profile_photos=true
 					WHERE (cluster_id,id)=($1,$2) AND deleted_at IS NULL`, state.cluster, state.object,
 			profile.Region, profile.Contact, profile.Bidirectional, profile.Price, state.teacher.Photos)
 		if err != nil {
@@ -463,8 +471,10 @@ func (b *Bot) teacherForm(ctx context.Context, uid int64, state panel) error {
 		}
 		rows = append(rows, []choice{{label, "admin.tfield:" + f.label}})
 	}
+	notice := "各项均可选填。点选项目填写或修改，点「完成输入」保存。"
 	photos := "图片资料"
 	if len(t.Photos) > 0 {
+		notice += "\n保存后，全部照片将显示在老师专帖频道。"
 		photos = fmt.Sprintf("✅ 图片资料（%d 张）", len(t.Photos))
 	}
 	back := "admin.teachernew"
@@ -472,7 +482,7 @@ func (b *Bot) teacherForm(ctx context.Context, uid int64, state panel) error {
 		back = fmt.Sprintf("admin.teacher:%d", state.object)
 	}
 	rows = append(rows, []choice{{photos, "admin.tphotos"}}, []choice{{"取消 / 返回", back}}, []choice{{"完成输入", "admin.tsave"}})
-	return b.show(ctx, uid, state, t.Profile.Text(t.Name)+"\n\n各项均可选填。点选项目填写或修改，点「完成输入」保存。", rows)
+	return b.show(ctx, uid, state, t.Profile.Text(t.Name)+"\n\n"+notice, rows)
 }
 
 func (b *Bot) teacherFormAction(ctx context.Context, uid int64, state panel, kind, arg string) error {
@@ -512,7 +522,7 @@ func (b *Bot) teacherPhotos(ctx context.Context, uid int64, state panel) error {
 		rows = append(rows, []choice{{"查看图片", "admin.tview"}, {"清空图片", "admin.tclear:photos"}})
 	}
 	rows = append(rows, []choice{{"返回资料列表", "admin.tform"}})
-	return b.show(ctx, uid, state, fmt.Sprintf("图片资料 · %d 张\n请以照片形式发送，可连续上传多张。图片仅供管理员查看。", n), rows)
+	return b.show(ctx, uid, state, fmt.Sprintf("图片资料 · %d 张\n请以照片形式发送，最多 50 张。点「完成输入」后，全部照片将显示在老师专帖频道。", n), rows)
 }
 
 func (b *Bot) setProfileField(ctx context.Context, uid int64, state panel, key, value string) error {

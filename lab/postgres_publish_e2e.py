@@ -109,6 +109,23 @@ def exercise(base, source, command, sql, dsn):
 
         q("UPDATE cpbot.teachers SET region='香港 <九龙>',contact='https://example.invalid/a;b?x=1&y=2',"
           "bidirectional='是',price='1000' WHERE (cluster_id,id)=(1,1)")
+        for step, (photos, public) in enumerate([("'{private}'", 'false'), ("'{first}'", 'true'),
+                                                 ("'{new,other}'", 'true'), ('NULL', 'true')]):
+            q(f"UPDATE cpbot.teachers SET profile_photos={photos},publish_profile_photos={public} WHERE (cluster_id,id)=(1,1); "
+              f"INSERT INTO cpbot.jobs(cluster_id,kind,binding,teacher,generation) VALUES(1,'summary',1,1,{9000+step})")
+            _, calls = drive(timed('tick', 14), expected=[success('editMessageText', {'message_id': 20})])
+            edit = calls[0]['params']
+            assert edit['message_id'] == 20 and edit['chat_id'] == -1000001
+            if step in (0, 3):
+                assert 'rich_message' not in edit and 'start=c1_review_1' in edit['text']
+            else:
+                cover, body, link = edit['rich_message']['blocks']
+                assert 'text' not in edit and '香港 <九龙>' in body['text'] and link['text']['url'].endswith('c1_review_1')
+                if step == 1:
+                    assert cover == {'type': 'photo', 'photo': {'type': 'photo', 'media': 'first'}}
+                else:
+                    assert [item['photo']['media'] for item in cover['blocks']] == ['new', 'other']
+            assert q('SELECT message,root FROM cpbot.posts WHERE cluster_id=1') == '20|30'
         q("INSERT INTO cpbot.jobs(cluster_id,kind,binding,teacher,generation) VALUES(1,'checkpost',1,1,20261125)")
         drive(timed('tick', 16), expected=[failure('editMessageText', 400, 'Bad Request: message to edit not found')])
         assert q('SELECT message,root,generation FROM cpbot.posts ORDER BY cluster_id') == '||2\n20|30|1'
@@ -326,7 +343,7 @@ def exercise(base, source, command, sql, dsn):
         drive(timed('tick', 16 * 86400 + 12), expected=[success('editMessageText', True)])
         assert q("SELECT state FROM cpbot.jobs WHERE (cluster_id,kind,generation)=(2,'checkpost',20261231)") == 'done'
 
-        return ['teacher_profile_summary_format_html_escape_and_inline_review_link', 'pending_proof_no_blind_retry', 'admin_remote_id_registration', 'replica_rebuild',
+        return ['teacher_photo_private_upgrade_add_replace_clear_same_post', 'teacher_profile_summary_format_html_escape_and_inline_review_link', 'pending_proof_no_blind_retry', 'admin_remote_id_registration', 'replica_rebuild',
                 'automatic_forward_wait_and_mapping', 'thread_photo_comment_markup', 'single_multipart_photo_and_caption',
                 'telegram_429_and_global_pacing', 'telegram_502_uncertain', 'admin_confirmation_preserves_photo_type',
                 'nightly_once_per_day', 'paused_cluster_excluded', 'withdrawn_proof_replaced', 'invalid_binding_blocked',

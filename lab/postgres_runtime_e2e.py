@@ -123,7 +123,7 @@ def exercise_runtime(base, source, sql, dsn, image):
                 elif method == 'getFile':
                     key = params['file_id']
                     result = {'file_path': 'photos/proof.jpg' if key == 'proof-photo' else 'backup/' + key}
-                elif method in ('sendMessage', 'sendPhoto', 'sendDocument'):
+                elif method in ('sendMessage', 'sendRichMessage', 'sendPhoto', 'sendDocument'):
                     message_id += 1
                     result = {'message_id': message_id}
                 elif method == 'editMessageText':
@@ -453,10 +453,11 @@ def exercise_runtime(base, source, sql, dsn, image):
             resume, _ = click(jobs, '继续任务')
             jobs = panel_for(resume, '发布任务')
             tid_b = int(sql('runtime', "SELECT id FROM cpbot.teachers WHERE name='新增乙'"))
-            post_b = wait_for(lambda e: e['method'] == 'sendMessage' and e['params'].get('chat_id') == -1000001
-                              and '👱‍♀️艺名：新增乙' in e['params'].get('text', ''), resume)
-            assert post_b['params']['text'].endswith(
-                f'💲价格：2500\n\n【综合评分】暂无\n✍️ <a href="https://t.me/review_bot?start=c1_review_{tid_b}">给这位老师写评价</a>')
+            post_b = wait_for(lambda e: e['method'] == 'sendRichMessage' and e['params'].get('chat_id') == -1000001, resume)
+            gallery, body, link = post_b['params']['rich_message']['blocks']
+            assert gallery['type'] == 'collage' and [item['photo']['media'] for item in gallery['blocks']] == ['large', 'second']
+            assert '👱‍♀️艺名：新增乙' in body['text'] and body['text'].endswith('💲价格：2500\n\n【综合评分】暂无')
+            assert link['text']['url'] == f'https://t.me/review_bot?start=c1_review_{tid_b}'
             assert post_b['params']['reply_markup'] == {'inline_keyboard': []}
             published = [(2, public), (2, feed)]
             published.extend((plain_review_id, plain) for plain in plain_deliveries)
@@ -573,6 +574,7 @@ def exercise_runtime(base, source, sql, dsn, image):
             assert exported['admin_policy'] == expected_policy
             assert exported['teacher_trash_days'] == 73
             exported_teacher = next(row for row in exported['tables']['teachers'] if row['name'] == '新增乙')
+            assert exported_teacher['publish_profile_photos'] is True
             assert exported_teacher['profile_photos'] == ['large', 'second']
             assert [exported_teacher[key] for key in ('region', 'contact', 'bidirectional', 'price')] == [
                 '九龙', '@new_teacher_b', '未提供', '2500']
@@ -655,7 +657,7 @@ def exercise_runtime(base, source, sql, dsn, image):
             assert sql('runtime', "SELECT price,profile_photos FROM cpbot.teachers WHERE name='新增乙'") == '2500|{large,second}'
             legacy = {k: v for k, v in exported.items() if k not in ('admin_policy', 'teacher_trash_days')}
             for row in legacy['tables']['teachers']:
-                for field in ('region', 'contact', 'bidirectional', 'price', 'profile_photos'):
+                for field in ('region', 'contact', 'bidirectional', 'price', 'profile_photos', 'publish_profile_photos'):
                     row.pop(field, None)
             for row in legacy['tables']['jobs']:
                 row.pop('target_message', None)
@@ -672,7 +674,7 @@ def exercise_runtime(base, source, sql, dsn, image):
             assert json.loads(sql('runtime', "SELECT value FROM cpbot.settings WHERE (cluster_id,key)=(1,'admin_policy')")) == expected_policy
             assert len(list((Path(source).parent/'recovery').glob('before-import-*.json'))) == 2
 
-            assert sql('runtime', "SELECT region IS NULL AND contact IS NULL AND bidirectional IS NULL AND price IS NULL AND profile_photos IS NULL FROM cpbot.teachers WHERE name='新增乙'") == 't'
+            assert sql('runtime', "SELECT region IS NULL AND contact IS NULL AND bidirectional IS NULL AND price IS NULL AND profile_photos IS NULL AND NOT publish_profile_photos FROM cpbot.teachers WHERE name='新增乙'") == 't'
 
             # Delete a teacher while a feed photo result is unknown. Purge is
             # denied both before confirmation and before the new cleanup runs.

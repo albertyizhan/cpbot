@@ -352,6 +352,9 @@ func prepareRecord(table string, row backupRecord, cid int64, definitions map[st
 	}
 	result["cluster_id"] = rawJSON(cid)
 	if table == "teachers" {
+		if result["publish_profile_photos"] == nil {
+			result["publish_profile_photos"] = rawJSON(false)
+		}
 		for _, key := range []string{"username", "deleted_at", "region", "contact", "bidirectional", "price", "profile_photos"} {
 			if result[key] == nil {
 				result[key] = rawJSON(nil)

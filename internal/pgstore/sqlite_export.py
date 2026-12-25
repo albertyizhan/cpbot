@@ -95,6 +95,7 @@ def cluster_data(db, tables, cluster_id, folder, group):
         if table == 'teachers':
             row.setdefault('username', None)
             row.setdefault('deleted_at', None)
+            row.setdefault('publish_profile_photos', False)
             for field in ('region', 'contact', 'bidirectional', 'price', 'profile_photos'):
                 row.setdefault(field, None)
         if table == 'history':
