@@ -98,6 +98,8 @@ def cluster_data(db, tables, cluster_id, folder, group):
             row.setdefault('publish_profile_photos', False)
             for field in ('region', 'contact', 'bidirectional', 'price', 'profile_photos'):
                 row.setdefault(field, None)
+        if table == 'posts':
+            row.setdefault('profile_album', None)
         if table == 'history':
             for key in ('before_value', 'after_value'):
                 value = json.loads(row[key])

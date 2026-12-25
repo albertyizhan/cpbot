@@ -132,9 +132,14 @@ def exercise_runtime(base, source, sql, dsn, image):
                 elif method == 'getFile':
                     key = params['file_id']
                     result = {'file_path': 'photos/proof.jpg' if key == 'proof-photo' else 'backup/' + key}
-                elif method in ('sendMessage', 'sendRichMessage', 'sendPhoto', 'sendDocument'):
+                elif method in ('sendMessage', 'sendPhoto', 'sendDocument'):
                     message_id += 1
                     result = {'message_id': message_id}
+                elif method == 'sendMediaGroup':
+                    result = []
+                    for _ in params['media']:
+                        message_id += 1
+                        result.append({'message_id': message_id, 'media_group_id': str(message_id - len(result))})
                 elif method == 'editMessageText':
                     result = {'message_id': params['message_id']}
                 else:
@@ -469,11 +474,14 @@ def exercise_runtime(base, source, sql, dsn, image):
             resume, _ = click(jobs, '继续任务')
             jobs = panel_for(resume, '发布任务')
             tid_b = int(sql('runtime', "SELECT id FROM cpbot.teachers WHERE name='新增乙'"))
-            post_b = wait_for(lambda e: e['method'] == 'sendRichMessage' and e['params'].get('chat_id') == -1000001, resume)
-            gallery, body, link = post_b['params']['rich_message']['blocks']
-            assert gallery['type'] == 'collage' and [item['photo']['media'] for item in gallery['blocks']] == album
-            assert '👱‍♀️艺名：新增乙' in body['text'] and body['text'].endswith('💲价格：2500\n\n【综合评分】暂无')
-            assert link['text']['url'] == f'https://t.me/review_bot?start=c1_review_{tid_b}'
+            album_post = wait_for(lambda e: e['method'] == 'sendMediaGroup' and e['params']['chat_id'] == -1000001, resume)
+            assert [item['media'] for item in album_post['params']['media']] == album
+            assert len({msg['media_group_id'] for msg in album_post['result']}) == 1
+            album_id = album_post['result'][0]['message_id']
+            post_b = panel_for(resume, f'https://t.me/c/1/{album_id}', user=-1000001)
+            assert post_b['method'] == 'editMessageText'
+            assert '👱‍♀️艺名：新增乙' in post_b['params']['text'] and '💲价格：2500' in post_b['params']['text']
+            assert f'https://t.me/review_bot?start=c1_review_{tid_b}' in post_b['params']['text']
             assert post_b['params']['reply_markup'] == {'inline_keyboard': []}
             published = [(2, public), (2, feed)]
             published.extend((plain_review_id, plain) for plain in plain_deliveries)
@@ -592,6 +600,8 @@ def exercise_runtime(base, source, sql, dsn, image):
             exported_teacher = next(row for row in exported['tables']['teachers'] if row['name'] == '新增乙')
             assert exported_teacher['publish_profile_photos'] is True
             assert exported_teacher['profile_photos'] == album
+            exported_post = next(row for row in exported['tables']['posts'] if row['teacher'] == tid_b and row['profile_album'])
+            assert exported_post['profile_album'] == {'photos': album, 'messages': [msg['message_id'] for msg in album_post['result']]}
             assert [exported_teacher[key] for key in ('region', 'contact', 'bidirectional', 'price')] == [
                 '九龙', '@new_teacher_b', '未提供', '2500']
             text_attempt = next(row for row in exported['tables']['jobs'] if row['generation'] == 20261129)
@@ -675,6 +685,8 @@ def exercise_runtime(base, source, sql, dsn, image):
             for row in legacy['tables']['teachers']:
                 for field in ('region', 'contact', 'bidirectional', 'price', 'profile_photos', 'publish_profile_photos'):
                     row.pop(field, None)
+            for row in legacy['tables']['posts']:
+                row.pop('profile_album', None)
             for row in legacy['tables']['jobs']:
                 row.pop('target_message', None)
             files['legacy.json'] = json.dumps(legacy).encode()

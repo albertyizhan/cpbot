@@ -223,6 +223,7 @@ type Message struct {
 	Text              string    `json:"text"`
 	Date              int64     `json:"date"`
 	Photos            []Photo   `json:"photo"`
+	MediaGroupID      string    `json:"media_group_id"`
 	ID                int64     `json:"message_id"`
 	Chat              Chat      `json:"chat"`
 	AutomaticForward  bool      `json:"is_automatic_forward"`

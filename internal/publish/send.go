@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -221,6 +222,8 @@ func (w *Worker) send(ctx context.Context, j job) (delivery, error) {
 		return delivery{}, w.checkBinding(ctx, j)
 	case "post", "checkpost", "summary":
 		return w.sendPost(ctx, j)
+	case "gallery":
+		return w.syncGallery(ctx, j)
 	case "redactpost":
 		return w.redactPost(ctx, j)
 	case "redact", "redactproof", "withdraw", "withdrawproof":
@@ -239,13 +242,15 @@ func (w *Worker) sendPost(ctx context.Context, j job) (delivery, error) {
 	var name string
 	var profile teacherprofile.Profile
 	var photos []string
+	var album *ProfileAlbum
 	var average *float64
 	var deleted bool
 	err := w.db.QueryRow(ctx, `SELECT t.name,coalesce(t.region,''),coalesce(t.contact,''),coalesce(t.bidirectional,''),coalesce(t.price,''),
-        CASE WHEN t.publish_profile_photos THEN t.profile_photos END,avg((r.data->>'综合')::double precision),t.deleted_at IS NOT NULL
+        CASE WHEN t.publish_profile_photos THEN t.profile_photos END,avg((r.data->>'综合')::double precision),t.deleted_at IS NOT NULL,
+		(SELECT profile_album FROM cpbot.posts WHERE (cluster_id,binding,teacher)=($1,$3,$2))
 		FROM cpbot.teachers t LEFT JOIN cpbot.reviews r
 		ON (t.cluster_id,t.id)=(r.cluster_id,r.teacher) AND r.status='accepted'
-		WHERE (t.cluster_id,t.id)=($1,$2) GROUP BY t.cluster_id,t.id`, j.cid, j.teacher).Scan(&name, &profile.Region, &profile.Contact, &profile.Bidirectional, &profile.Price, &photos, &average, &deleted)
+		WHERE (t.cluster_id,t.id)=($1,$2) GROUP BY t.cluster_id,t.id`, j.cid, j.teacher, j.binding).Scan(&name, &profile.Region, &profile.Contact, &profile.Bidirectional, &profile.Price, &photos, &average, &deleted, &album)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return delivery{}, jobError("老师不存在")
 	}
@@ -260,38 +265,30 @@ func (w *Worker) sendPost(ctx context.Context, j job) (delivery, error) {
 		score = fmt.Sprintf("%.1f / 10", *average)
 	}
 	body := profile.Text(name) + "\n\n【综合评分】" + score
-	params := telegram.Params{"chat_id": j.channel, "reply_markup": emptyKeyboard()}
-	method := "sendMessage"
-	if len(photos) == 0 {
-		params["text"] = fmt.Sprintf("%s\n✍️ <a href=\"%s\">给这位老师写评价</a>", html.EscapeString(body), w.reviewLink(j))
-		params["parse_mode"] = "HTML"
-		params["link_preview_options"] = telegram.Params{"is_disabled": true}
-	} else {
-		method = "sendRichMessage"
-		gallery := make([]telegram.Params, 0, len(photos))
-		for _, id := range photos {
-			gallery = append(gallery, telegram.Params{"type": "photo", "photo": telegram.Params{"type": "photo", "media": id}})
+	text := fmt.Sprintf("%s\n✍️ <a href=\"%s\">给这位老师写评价</a>", html.EscapeString(body), w.reviewLink(j))
+	if album != nil && slices.Equal(album.Photos, photos) && len(album.Messages) == len(photos) {
+		for start := 0; start < len(photos); {
+			n := galleryBatchSize(len(photos) - start)
+			label := fmt.Sprintf("📷 查看图片资料（%d 张）", n)
+			if n < len(photos) {
+				label = fmt.Sprintf("📷 查看图片 %d–%d", start+1, start+n)
+			}
+			text += fmt.Sprintf("\n<a href=\"%s\">%s</a>", channelPostLink(j.channel, album.Messages[start]), label)
+			start += n
 		}
-		cover := gallery[0]
-		if len(gallery) > 1 {
-			cover = telegram.Params{"type": "collage", "blocks": gallery}
-		}
-		params["rich_message"] = telegram.Params{"blocks": []telegram.Params{
-			cover,
-			{"type": "paragraph", "text": body},
-			{"type": "paragraph", "text": telegram.Params{"type": "url", "text": "✍️ 给这位老师写评价", "url": w.reviewLink(j)}},
-		}}
 	}
+	params := telegram.Params{"chat_id": j.channel, "text": text, "parse_mode": "HTML", "reply_markup": emptyKeyboard(),
+		"link_preview_options": telegram.Params{"is_disabled": true}}
 	if j.post != nil {
 		params["message_id"] = *j.post
 		return delivery{}, w.api.CallOnce(ctx, "editMessageText", params, nil)
 	}
-	return w.newMessage(ctx, "post", method, params)
+	return w.newMessage(ctx, "post", params)
 }
 
-func (w *Worker) newMessage(ctx context.Context, location, method string, params telegram.Params) (delivery, error) {
+func (w *Worker) newMessage(ctx context.Context, location string, params telegram.Params) (delivery, error) {
 	var message telegram.Message
-	if err := w.api.CallOnce(ctx, method, params, &message); err != nil {
+	if err := w.api.CallOnce(ctx, "sendMessage", params, &message); err != nil {
 		return delivery{}, err
 	}
 	if message.ID <= 0 {
@@ -402,7 +399,7 @@ func (w *Worker) sendReview(ctx context.Context, j job) (delivery, error) {
 		return delivery{location: "publications", message: sent.ID, photo: true}, nil
 	}
 	params["text"] = text
-	return w.newMessage(ctx, "publications", "sendMessage", params)
+	return w.newMessage(ctx, "publications", params)
 }
 
 func reply(message int64) telegram.Params {

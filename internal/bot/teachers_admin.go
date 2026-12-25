@@ -372,7 +372,7 @@ func (b *Bot) purgeTeacher(ctx context.Context, uid, cid, id int64) error {
 	return pgx.BeginFunc(ctx, b.db, func(tx pgx.Tx) error {
 		var trash, pending bool
 		err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM cpbot.teachers WHERE (cluster_id,id)=($1,$2) AND deleted_at IS NOT NULL),
-			EXISTS(SELECT 1 FROM cpbot.jobs WHERE (cluster_id,teacher)=($1,$2) AND (kind IN('redact','redactproof','redactpost','withdraw','withdrawproof') OR state IN ('sending','uncertain')) AND state NOT IN('done','superseded'))`, cid, id).Scan(&trash, &pending)
+			EXISTS(SELECT 1 FROM cpbot.jobs WHERE (cluster_id,teacher)=($1,$2) AND (kind IN('redact','redactproof','redactpost','gallery','withdraw','withdrawproof') OR state IN ('sending','uncertain')) AND state NOT IN('done','superseded'))`, cid, id).Scan(&trash, &pending)
 		if err != nil {
 			return err
 		}
@@ -477,7 +477,7 @@ func (b *Bot) teacherForm(ctx context.Context, uid int64, state panel) error {
 	notice := "各项均可选填。点选项目填写或修改，点「完成输入」保存。"
 	photos := "图片资料"
 	if len(t.Photos) > 0 {
-		notice += "\n保存后，全部照片将显示在老师专帖频道。"
+		notice += "\n保存后，全部照片会发布为频道相册，并在原主帖添加入口。"
 		photos = fmt.Sprintf("✅ 图片资料（%d 张）", len(t.Photos))
 	}
 	back := "admin.teachernew"
@@ -526,7 +526,7 @@ func (b *Bot) teacherPhotos(ctx context.Context, uid int64, state panel, refresh
 		{{"查看图片", "admin.tview"}, {"清空图片", "admin.tclear:photos"}},
 		{{"返回资料列表", "admin.tform"}},
 	}
-	text := fmt.Sprintf("图片资料 · %d 张\n可一次发送相册，也可逐张上传，最多 50 张。确认张数后返回资料列表，点「完成输入」同步到老师专帖频道。", len(state.teacher.Photos))
+	text := fmt.Sprintf("图片资料 · %d 张\n可一次发送相册，也可逐张上传，最多 50 张。确认张数后返回资料列表，点「完成输入」同步到老师专帖频道的相册。", len(state.teacher.Photos))
 	return b.showPanel(ctx, uid, state, text, rows, false, refresh)
 }
 

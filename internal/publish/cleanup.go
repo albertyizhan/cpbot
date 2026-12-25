@@ -30,5 +30,8 @@ func EnqueueCleanup(ctx context.Context, db executor, cid, teacher, review int64
 		SET state='pending',due=0,error='',target_message=excluded.target_message
 		WHERE jobs.state='superseded' OR jobs.state='done' AND NOT EXISTS (
 			SELECT 1 FROM cpbot.settings s WHERE (s.cluster_id,s.key,s.value)=(excluded.cluster_id,'public_cleanup_v1','1'))`, cid, teacher, review)
-	return err
+	if err != nil || review != 0 {
+		return err
+	}
+	return EnqueueGallery(ctx, db, cid, teacher)
 }

@@ -351,6 +351,9 @@ func prepareRecord(table string, row backupRecord, cid int64, definitions map[st
 		result[key] = raw
 	}
 	result["cluster_id"] = rawJSON(cid)
+	if table == "posts" && result["profile_album"] == nil {
+		result["profile_album"] = rawJSON(nil)
+	}
 	if table == "teachers" {
 		if result["publish_profile_photos"] == nil {
 			result["publish_profile_photos"] = rawJSON(false)
@@ -416,6 +419,24 @@ func prepareRecord(table string, row backupRecord, cid int64, definitions map[st
 				}
 			}
 		case "jsonb":
+			if table == "posts" && column == "profile_album" {
+				var album publish.ProfileAlbum
+				if json.Unmarshal(raw, &album) != nil || len(album.Messages) == 0 || len(album.Messages) > 50 ||
+					(len(album.Photos) != 0 && len(album.Messages) > len(album.Photos)) || len(album.Photos) > 50 {
+					return bad()
+				}
+				for _, id := range album.Messages {
+					if id <= 0 {
+						return bad()
+					}
+				}
+				for _, photo := range album.Photos {
+					if strings.TrimSpace(photo) == "" {
+						return bad()
+					}
+				}
+				continue
+			}
 			value, err := recordText(result, column)
 			if err != nil {
 				return bad()
@@ -716,7 +737,7 @@ func verifyBackupRelations(ctx context.Context, tx pgx.Tx, cid int64) error {
 		(b.id IS NULL OR b.mode NOT IN('feed','thread') OR p.generation<=0 OR p.message<=0 OR p.chat_id<>coalesce(b.discussion,b.chat_id))
 		UNION ALL SELECT 1 FROM cpbot.jobs j LEFT JOIN cpbot.bindings b ON (b.cluster_id,b.id)=(j.cluster_id,j.binding)
 		LEFT JOIN cpbot.teachers t ON (t.cluster_id,t.id)=(j.cluster_id,j.teacher) LEFT JOIN cpbot.reviews r ON (r.cluster_id,r.id)=(j.cluster_id,j.review)
-		WHERE j.cluster_id=$1 AND (b.id IS NULL OR j.generation<=0 OR j.kind NOT IN ('post','comment','feed','summary','checkpost','check','health','proof','redact','redactproof','redactpost','withdraw','withdrawproof','commentbuttons')
+		WHERE j.cluster_id=$1 AND (b.id IS NULL OR j.generation<=0 OR j.kind NOT IN ('post','comment','feed','summary','checkpost','check','health','proof','redact','redactproof','redactpost','withdraw','withdrawproof','commentbuttons','gallery')
 		OR j.target_message IS NOT NULL AND (j.target_message<=0 OR j.kind<>'redactpost')
 		OR j.kind<>'health' AND t.id IS NULL OR j.review<>0 AND (r.id IS NULL OR r.teacher<>j.teacher))
 		UNION ALL SELECT 1 FROM cpbot.drafts d WHERE d.cluster_id=$1 AND d.data?'老师' AND NOT EXISTS(SELECT 1 FROM cpbot.teachers t

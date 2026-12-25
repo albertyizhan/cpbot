@@ -158,6 +158,7 @@ CREATE TABLE posts (
     teacher bigint NOT NULL,
     message bigint,
     root bigint,
+    profile_album jsonb,
     generation bigint NOT NULL DEFAULT 1,
     PRIMARY KEY (cluster_id, binding, teacher),
     FOREIGN KEY (cluster_id, binding) REFERENCES bindings(cluster_id, id)

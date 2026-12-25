@@ -52,6 +52,10 @@ func Upgrade(ctx context.Context, db *pgx.Conn) error {
 			ADD COLUMN IF NOT EXISTS price text,
 			ADD COLUMN IF NOT EXISTS profile_photos text[],
 			ADD COLUMN IF NOT EXISTS publish_profile_photos boolean NOT NULL DEFAULT false`)
+		if err != nil {
+			return err
+		}
+		_, err = tx.Exec(ctx, `ALTER TABLE cpbot.posts ADD COLUMN IF NOT EXISTS profile_album jsonb`)
 		return err
 	})
 }

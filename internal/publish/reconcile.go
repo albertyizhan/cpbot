@@ -242,6 +242,8 @@ func (w *Worker) ConfirmUncertain(ctx context.Context, cid, id, actor, message i
 			generation = j.revision
 		}
 		switch j.kind {
+		case "gallery":
+			return jobError("相册不能登记单条消息 ID。请先核对并移除本次已发出的相册，再重试。")
 		case "post", "checkpost", "summary":
 			if j.replica() != generation && !deleted {
 				return jobError("专帖已换代，请核对旧讨论串后处理")
