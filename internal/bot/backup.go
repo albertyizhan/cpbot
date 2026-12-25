@@ -421,7 +421,7 @@ func prepareRecord(table string, row backupRecord, cid int64, definitions map[st
 		case "jsonb":
 			if table == "posts" && column == "profile_album" {
 				var album publish.ProfileAlbum
-				if json.Unmarshal(raw, &album) != nil || len(album.Messages) == 0 || len(album.Messages) > 50 ||
+				if json.Unmarshal(raw, &album) != nil || len(album.Messages) == 0 || len(album.Messages) > 50 || album.Previous < 0 ||
 					(len(album.Photos) != 0 && len(album.Messages) > len(album.Photos)) || len(album.Photos) > 50 {
 					return bad()
 				}

@@ -424,6 +424,13 @@ func (b *Bot) saveTeacherForm(ctx context.Context, uid int64, state panel) error
 	if len(state.teacher.Photos) > maxProfilePhotos {
 		return pgstore.UserError("图片超过 50 张，请清空后重新上传。")
 	}
+	if len(state.teacher.Photos) > 0 {
+		body := state.teacher.Profile.Text(state.teacher.Name) + "\n\n【综合评分】10.0 / 10"
+		if err := publish.ValidateProfileCaption(body); err != nil {
+			return pgstore.UserError(err.Error())
+		}
+	}
+
 	if state.object == 0 {
 		if err := b.addTeacher(ctx, state.cluster, uid, *state.teacher); err != nil {
 			return err
@@ -477,7 +484,7 @@ func (b *Bot) teacherForm(ctx context.Context, uid int64, state panel) error {
 	notice := "各项均可选填。点选项目填写或修改，点「完成输入」保存。"
 	photos := "图片资料"
 	if len(t.Photos) > 0 {
-		notice += "\n保存后，全部照片会发布为频道相册，并在原主帖添加入口。"
+		notice += "\n保存后，文字和图片会一起发布到老师专帖。"
 		photos = fmt.Sprintf("✅ 图片资料（%d 张）", len(t.Photos))
 	}
 	back := "admin.teachernew"
@@ -526,7 +533,7 @@ func (b *Bot) teacherPhotos(ctx context.Context, uid int64, state panel, refresh
 		{{"查看图片", "admin.tview"}, {"清空图片", "admin.tclear:photos"}},
 		{{"返回资料列表", "admin.tform"}},
 	}
-	text := fmt.Sprintf("图片资料 · %d 张\n可一次发送相册，也可逐张上传，最多 50 张。确认张数后返回资料列表，点「完成输入」同步到老师专帖频道的相册。", len(state.teacher.Photos))
+	text := fmt.Sprintf("图片资料 · %d 张\n可一次发送相册，也可逐张上传，最多 50 张。确认张数后返回资料列表，点「完成输入」将文字和图片一起发布到老师专帖。", len(state.teacher.Photos))
 	return b.showPanel(ctx, uid, state, text, rows, false, refresh)
 }
 

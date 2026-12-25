@@ -235,47 +235,76 @@ func (w *Worker) send(ctx context.Context, j job) (delivery, error) {
 	}
 }
 
-func (w *Worker) sendPost(ctx context.Context, j job) (delivery, error) {
-	if j.generation == nil {
-		return delivery{}, jobError("缺少老师专帖记录")
-	}
+type teacherPost struct {
+	body    string
+	photos  []string
+	deleted bool
+}
+
+func (post teacherPost) caption(link string) string {
+	return fmt.Sprintf("%s\n✍️ <a href=\"%s\">给这位老师写评价</a>", html.EscapeString(post.body), link)
+}
+
+func (w *Worker) teacherPost(ctx context.Context, j job) (teacherPost, error) {
 	var name string
 	var profile teacherprofile.Profile
-	var photos []string
-	var album *ProfileAlbum
 	var average *float64
-	var deleted bool
+	var post teacherPost
 	err := w.db.QueryRow(ctx, `SELECT t.name,coalesce(t.region,''),coalesce(t.contact,''),coalesce(t.bidirectional,''),coalesce(t.price,''),
-        CASE WHEN t.publish_profile_photos THEN t.profile_photos END,avg((r.data->>'综合')::double precision),t.deleted_at IS NOT NULL,
-		(SELECT profile_album FROM cpbot.posts WHERE (cluster_id,binding,teacher)=($1,$3,$2))
+		CASE WHEN t.publish_profile_photos AND t.deleted_at IS NULL THEN t.profile_photos END,
+		avg((r.data->>'综合')::double precision),t.deleted_at IS NOT NULL
 		FROM cpbot.teachers t LEFT JOIN cpbot.reviews r
 		ON (t.cluster_id,t.id)=(r.cluster_id,r.teacher) AND r.status='accepted'
-		WHERE (t.cluster_id,t.id)=($1,$2) GROUP BY t.cluster_id,t.id`, j.cid, j.teacher, j.binding).Scan(&name, &profile.Region, &profile.Contact, &profile.Bidirectional, &profile.Price, &photos, &average, &deleted, &album)
+		WHERE (t.cluster_id,t.id)=($1,$2) GROUP BY t.cluster_id,t.id`, j.cid, j.teacher).
+		Scan(&name, &profile.Region, &profile.Contact, &profile.Bidirectional, &profile.Price, &post.photos, &average, &post.deleted)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return delivery{}, jobError("老师不存在")
+		return post, jobError("老师不存在")
 	}
 	if err != nil {
-		return delivery{}, err
-	}
-	if deleted {
-		return w.redactPost(ctx, j)
+		return post, err
 	}
 	score := "暂无"
 	if average != nil {
 		score = fmt.Sprintf("%.1f / 10", *average)
 	}
-	body := profile.Text(name) + "\n\n【综合评分】" + score
-	text := fmt.Sprintf("%s\n✍️ <a href=\"%s\">给这位老师写评价</a>", html.EscapeString(body), w.reviewLink(j))
-	if album != nil && slices.Equal(album.Photos, photos) && len(album.Messages) == len(photos) {
-		for start := 0; start < len(photos); {
-			n := galleryBatchSize(len(photos) - start)
-			label := fmt.Sprintf("📷 查看图片资料（%d 张）", n)
-			if n < len(photos) {
-				label = fmt.Sprintf("📷 查看图片 %d–%d", start+1, start+n)
+	post.body = profile.Text(name) + "\n\n【综合评分】" + score
+	return post, nil
+}
+
+func (w *Worker) sendPost(ctx context.Context, j job) (delivery, error) {
+	if j.generation == nil {
+		return delivery{}, jobError("缺少老师专帖记录")
+	}
+	post, err := w.teacherPost(ctx, j)
+	if err != nil {
+		return delivery{}, err
+	}
+	if post.deleted {
+		return w.redactPost(ctx, j)
+	}
+	var album *ProfileAlbum
+	err = w.db.QueryRow(ctx, `SELECT profile_album FROM cpbot.posts WHERE (cluster_id,binding,teacher)=($1,$2,$3)`, j.cid, j.binding, j.teacher).Scan(&album)
+	if err != nil {
+		return delivery{}, err
+	}
+	text := post.caption(w.reviewLink(j))
+	if len(post.photos) > 0 || album != nil {
+		if album != nil && j.post != nil && *j.post == album.Messages[0] && slices.Equal(album.Photos, post.photos) {
+			if err := ValidateProfileCaption(post.body); err != nil {
+				return delivery{}, err
 			}
-			text += fmt.Sprintf("\n<a href=\"%s\">%s</a>", channelPostLink(j.channel, album.Messages[start]), label)
-			start += n
+			for i := 0; i < len(album.Messages); i += galleryBatchSize(len(post.photos) - i) {
+				params := telegram.Params{"chat_id": j.channel, "message_id": album.Messages[i],
+					"caption": text, "parse_mode": "HTML", "reply_markup": emptyKeyboard()}
+				err := w.api.CallOnce(ctx, "editMessageCaption", params, nil)
+				var remote *telegram.Error
+				if err != nil && !(errors.As(err, &remote) && unchanged(remote.Description)) {
+					return delivery{}, err
+				}
+			}
+			return delivery{}, nil
 		}
+		return delivery{}, nil // The gallery job switches between text and album formats.
 	}
 	params := telegram.Params{"chat_id": j.channel, "text": text, "parse_mode": "HTML", "reply_markup": emptyKeyboard(),
 		"link_preview_options": telegram.Params{"is_disabled": true}}
@@ -495,15 +524,26 @@ func (w *Worker) redact(ctx context.Context, j job) (delivery, error) {
 	return delivery{note: note}, err
 }
 
+const deletedTeacherPost = "此老师已删除。历史评价已移入回收站。"
+
 func (w *Worker) redactPost(ctx context.Context, j job) (delivery, error) {
 	message := j.target
 	if message == nil {
-		message = j.post // Backwards compatibility with pre-upgrade cleanup jobs.
+		message = j.post
 	}
-	if message != nil {
-		return delivery{}, w.edit(ctx, j.channel, *message, "此老师已删除。历史评价已移入回收站。", emptyKeyboard())
+	if message == nil {
+		return delivery{}, nil
 	}
-	return delivery{}, nil
+	var album *ProfileAlbum
+	err := w.db.QueryRow(ctx, `SELECT profile_album FROM cpbot.posts WHERE (cluster_id,binding,teacher)=($1,$2,$3)`, j.cid, j.binding, j.teacher).Scan(&album)
+	if err != nil {
+		return delivery{}, err
+	}
+	if album != nil && slices.Contains(album.Messages, *message) {
+		// The gallery cleanup job removes every album item, including the cover.
+		return delivery{}, nil
+	}
+	return delivery{}, w.edit(ctx, j.channel, *message, deletedTeacherPost, emptyKeyboard())
 }
 
 func (w *Worker) neutralProof(ctx context.Context, chat, message int64, caption string) error {

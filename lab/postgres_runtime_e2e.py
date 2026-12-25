@@ -478,11 +478,11 @@ def exercise_runtime(base, source, sql, dsn, image):
             assert [item['media'] for item in album_post['params']['media']] == album
             assert len({msg['media_group_id'] for msg in album_post['result']}) == 1
             album_id = album_post['result'][0]['message_id']
-            post_b = panel_for(resume, f'https://t.me/c/1/{album_id}', user=-1000001)
-            assert post_b['method'] == 'editMessageText'
-            assert '👱‍♀️艺名：新增乙' in post_b['params']['text'] and '💲价格：2500' in post_b['params']['text']
-            assert f'https://t.me/review_bot?start=c1_review_{tid_b}' in post_b['params']['text']
-            assert post_b['params']['reply_markup'] == {'inline_keyboard': []}
+            caption = album_post['params']['media'][0]['caption']
+            assert '👱‍♀️艺名：新增乙' in caption and '💲价格：2500' in caption
+            assert f'https://t.me/review_bot?start=c1_review_{tid_b}' in caption
+            assert '返回老师专帖' not in caption
+            assert sql('runtime', f'SELECT message FROM cpbot.posts WHERE (cluster_id,teacher)=(1,{tid_b})') == str(album_id)
             published = [(2, public), (2, feed)]
             published.extend((plain_review_id, plain) for plain in plain_deliveries)
             for review_id, delivery in published:

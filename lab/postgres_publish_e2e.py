@@ -113,17 +113,41 @@ def exercise(base, source, command, sql, dsn):
         drive({'operation': 'recover'})
         assert q("SELECT count(*) FROM cpbot.jobs WHERE kind='gallery'") == '0'
         q("UPDATE cpbot.teachers SET profile_photos='{one,two,three,four,five}',publish_profile_photos=true WHERE (cluster_id,id)=(1,1)")
+        q("""UPDATE cpbot.posts SET profile_album='{"photos":["one","two"],"messages":[401,402]}'
+            WHERE (cluster_id,binding,teacher)=(1,1,1)""")
         drive({'operation': 'recover'})
+        for message in (402, 401):
+            _, calls = drive(timed('tick', 14), expected=[success('deleteMessage', True)])
+            assert calls[0]['params']['message_id'] == message
+        _, calls = drive(timed('tick', 14), expected=[failure('deleteMessage', 400, "Bad Request: message can't be deleted")])
+        assert calls[0]['params']['message_id'] == 20
+        assert q("SELECT state FROM cpbot.jobs WHERE kind='gallery'") == 'blocked'
+        assert 'https://t.me/c/1/20' in q("SELECT error FROM cpbot.jobs WHERE kind='gallery'")
+        drive({'operation': 'recover'}, timed('tick', 14))
+        assert q('SELECT message,root FROM cpbot.posts WHERE cluster_id=1') == '20|30'
+        # The administrator removed the old post in Telegram, then retried the job.
+        q("UPDATE cpbot.jobs SET state='pending',due=0 WHERE kind='gallery'")
+        _, calls = drive(timed('tick', 14), expected=[failure('deleteMessage', 400, 'Bad Request: message to delete not found')])
+        assert calls[0]['params']['message_id'] == 20
+        assert q('SELECT message,root FROM cpbot.posts WHERE cluster_id=1') == '|'
         _, calls = drive(timed('tick', 14), expected=[success('sendMediaGroup', [{'message_id': i, 'media_group_id': 'album-501'} for i in range(501, 506)])])
         assert calls[0]['params']['chat_id'] == -1000001
         assert [p['media'] for p in calls[0]['params']['media']] == ['one', 'two', 'three', 'four', 'five']
-        assert 'https://t.me/c/1/20' in calls[0]['params']['media'][0]['caption']
-        _, calls = drive(timed('tick', 14), expected=[success('editMessageText', {'message_id': 20})])
-        assert 'https://t.me/c/1/501' in calls[0]['params']['text'] and '（5 张）' in calls[0]['params']['text']
-        assert calls[0]['params']['message_id'] == 20
+        caption = calls[0]['params']['media'][0]['caption']
+        assert '👱‍♀️艺名：老师1' in caption and '香港 &lt;九龙&gt;' in caption
+        assert '【综合评分】8.0 / 10' in caption and 'start=c1_review_1' in caption
+        assert all('caption' not in item for item in calls[0]['params']['media'][1:])
+        assert q('SELECT message,root,generation FROM cpbot.posts WHERE cluster_id=1') == '501||3'
         drive({'operation': 'recover'})
         assert q("SELECT state FROM cpbot.jobs WHERE kind='gallery'") == 'done'
 
+        drive({'operation': 'forward', 'message': {'is_automatic_forward': True, 'chat': {'id': -1000101},
+               'message_id': 530, 'forward_origin': {'chat': {'id': -1000001}, 'message_id': 501}}})
+        assert q('SELECT message,root FROM cpbot.posts WHERE cluster_id=1') == '501|530'
+        q("UPDATE cpbot.teachers SET price='1200' WHERE (cluster_id,id)=(1,1); "
+          "INSERT INTO cpbot.jobs(cluster_id,kind,binding,teacher,generation) VALUES(1,'summary',1,1,9010)")
+        _, calls = drive(timed('tick', 14), expected=[success('editMessageCaption', {'message_id': 501})])
+        assert '💲价格：1200' in calls[0]['params']['caption'] and calls[0]['params']['message_id'] == 501
         q("UPDATE cpbot.teachers SET profile_photos=ARRAY(SELECT 'new-'||i FROM generate_series(1,11) i) WHERE (cluster_id,id)=(1,1)")
         drive({'operation': 'recover'})
         for message in range(505, 500, -1):
@@ -132,8 +156,8 @@ def exercise(base, source, command, sql, dsn):
         for first, last in ((1, 9), (10, 11)):
             _, calls = drive(timed('tick', 14), expected=[success('sendMediaGroup', [{'message_id': 600+i, 'media_group_id': f'album-{first}'} for i in range(first,last+1)])])
             assert [m['media'] for m in calls[0]['params']['media']] == [f'new-{i}' for i in range(first,last+1)]
-        _, calls = drive(timed('tick', 14), expected=[success('editMessageText', {'message_id': 20})])
-        assert all(f'https://t.me/c/1/{i}' in calls[0]['params']['text'] for i in (601, 610))
+            assert '💲价格：1200' in calls[0]['params']['media'][0]['caption']
+        assert q('SELECT message,root FROM cpbot.posts WHERE cluster_id=1') == '601|'
 
         q("UPDATE cpbot.teachers SET profile_photos=NULL WHERE (cluster_id,id)=(1,1)")
         drive({'operation': 'recover'})
@@ -143,9 +167,13 @@ def exercise(base, source, command, sql, dsn):
         assert calls[-1]['params']['message_id'] == 611
         for _ in range(10):
             drive(timed('tick', 14), expected=[success('deleteMessage', True)])
-        _, calls = drive(timed('tick', 14), expected=[success('editMessageText', {'message_id': 20})])
-        assert '查看图片' not in calls[0]['params']['text']
-        assert q('SELECT message,root FROM cpbot.posts WHERE cluster_id=1') == '20|30'
+        _, calls = drive(timed('tick', 14), expected=[success('sendMessage', {'message_id': 700})])
+        assert '💲价格：1200' in calls[0]['params']['text']
+        assert q('SELECT message,root FROM cpbot.posts WHERE cluster_id=1') == '700|'
+
+        # The independent missing-post/rebuild scenario starts from its original fixture.
+        q("UPDATE cpbot.posts SET message=20,root=30,generation=1 WHERE cluster_id=1; "
+          "UPDATE cpbot.teachers SET price='1000' WHERE (cluster_id,id)=(1,1)")
         q("INSERT INTO cpbot.jobs(cluster_id,kind,binding,teacher,generation) VALUES(1,'checkpost',1,1,20261125)")
         drive(timed('tick', 16), expected=[failure('editMessageText', 400, 'Bad Request: message to edit not found')])
         assert q('SELECT message,root,generation FROM cpbot.posts ORDER BY cluster_id') == '||2\n20|30|1'
@@ -363,7 +391,7 @@ def exercise(base, source, command, sql, dsn):
         drive(timed('tick', 16 * 86400 + 12), expected=[success('editMessageText', True)])
         assert q("SELECT state FROM cpbot.jobs WHERE (cluster_id,kind,generation)=(2,'checkpost',20261231)") == 'done'
 
-        return ['native_profile_album_upgrade_five_photos_replace_chunk_and_clear', 'teacher_profile_summary_format_html_escape_and_inline_review_link', 'pending_proof_no_blind_retry', 'admin_remote_id_registration', 'replica_rebuild',
+        return ['delete_legacy_post_before_captioned_album_and_retry_after_manual_delete', 'teacher_profile_summary_format_html_escape_and_inline_review_link', 'pending_proof_no_blind_retry', 'admin_remote_id_registration', 'replica_rebuild',
                 'automatic_forward_wait_and_mapping', 'thread_photo_comment_markup', 'single_multipart_photo_and_caption',
                 'telegram_429_and_global_pacing', 'telegram_502_uncertain', 'admin_confirmation_preserves_photo_type',
                 'nightly_once_per_day', 'paused_cluster_excluded', 'withdrawn_proof_replaced', 'invalid_binding_blocked',

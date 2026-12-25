@@ -198,12 +198,13 @@ func (w *Worker) deferJob(ctx context.Context, j job, until time.Time, reason st
 }
 
 type delivery struct {
-	location string
-	message  int64
-	photo    bool
-	note     string
-	album    *ProfileAlbum
-	again    bool
+	location   string
+	message    int64
+	photo      bool
+	note       string
+	album      *ProfileAlbum
+	again      bool
+	retirePost bool
 }
 
 func (w *Worker) complete(ctx context.Context, j job, result delivery) error {
@@ -214,8 +215,15 @@ func (w *Worker) complete(ctx context.Context, j job, result delivery) error {
 			_, err = tx.Exec(ctx, `UPDATE cpbot.posts SET message=$4 WHERE (cluster_id,binding,teacher)=($1,$2,$3)`,
 				j.cid, j.binding, j.teacher, result.message)
 		case "gallery":
-			_, err = tx.Exec(ctx, `UPDATE cpbot.posts SET profile_album=$4 WHERE (cluster_id,binding,teacher)=($1,$2,$3)`,
-				j.cid, j.binding, j.teacher, result.album)
+			_, err = tx.Exec(ctx, `UPDATE cpbot.posts SET profile_album=$4 WHERE (cluster_id,binding,teacher)=($1,$2,$3)`, j.cid, j.binding, j.teacher, result.album)
+			if err == nil && (result.retirePost || result.message > 0) {
+				var message *int64
+				if result.message > 0 {
+					message = &result.message
+				}
+				_, err = tx.Exec(ctx, `UPDATE cpbot.posts SET message=$4,root=NULL,generation=generation+1
+					WHERE (cluster_id,binding,teacher)=($1,$2,$3)`, j.cid, j.binding, j.teacher, message)
+			}
 		case "publications":
 			_, err = tx.Exec(ctx, `INSERT INTO cpbot.publications(cluster_id,binding,review,generation,message,chat_id,photo)
 				VALUES($1,$2,$3,$4,$5,$6,$7)`, j.cid, j.binding, j.review, j.replica(), result.message, j.destination(), result.photo)
@@ -236,11 +244,13 @@ func (w *Worker) complete(ctx context.Context, j job, result delivery) error {
 				return err
 			}
 		case "gallery":
-			_, err := tx.Exec(ctx, `INSERT INTO cpbot.jobs(cluster_id,kind,binding,teacher,review,generation)
-				SELECT cluster_id,'summary',$2,id,0,$4 FROM cpbot.teachers
-				WHERE (cluster_id,id)=($1,$3) AND deleted_at IS NULL
-				ON CONFLICT DO NOTHING`, j.cid, j.binding, j.teacher, time.Now().UnixMicro())
-			return err
+			if result.retirePost {
+				_, err := tx.Exec(ctx, `INSERT INTO cpbot.jobs(cluster_id,kind,binding,teacher,review,generation)
+					SELECT cluster_id,'summary',$2,id,0,$4 FROM cpbot.teachers
+					WHERE (cluster_id,id)=($1,$3) AND deleted_at IS NULL
+					ON CONFLICT DO NOTHING`, j.cid, j.binding, j.teacher, time.Now().UnixMicro())
+				return err
+			}
 		}
 		if j.review != 0 && j.mode == "thread" && j.kind == "comment" {
 			return Enqueue(ctx, tx, j.cid, "summary", j.binding, j.teacher, 0, j.review+1000000)

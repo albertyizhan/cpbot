@@ -50,7 +50,7 @@ func rebuild(ctx context.Context, tx pgx.Tx, cid, bid, tid int64) error {
 	}
 	_, err = tx.Exec(ctx, `UPDATE cpbot.jobs SET state='superseded'
 		WHERE (cluster_id,binding,teacher)=($1,$2,$3) AND state IN ('pending','blocked')
-		AND kind NOT IN ('withdraw','withdrawproof','redact','redactproof','redactpost')`, cid, bid, tid)
+		AND kind NOT IN ('withdraw','withdrawproof','redact','redactproof','redactpost','gallery')`, cid, bid, tid)
 	if err != nil {
 		return err
 	}
