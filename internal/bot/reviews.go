@@ -36,17 +36,21 @@ type panel struct {
 type choice struct{ label, action string }
 
 func (b *Bot) show(ctx context.Context, uid int64, state panel, text string, rows [][]choice) error {
-	return b.showPanel(ctx, uid, state, text, rows, false)
+	return b.showPanel(ctx, uid, state, text, rows, false, false)
 }
 
 func (b *Bot) showHTML(ctx context.Context, uid int64, state panel, text string, rows [][]choice) error {
-	return b.showPanel(ctx, uid, state, text, rows, true)
+	return b.showPanel(ctx, uid, state, text, rows, true, false)
 }
 
-func (b *Bot) showPanel(ctx context.Context, uid int64, state panel, text string, rows [][]choice, parseHTML bool) error {
-	nonce, err := pgstore.NewToken(5)
-	if err != nil {
-		return err
+func (b *Bot) showPanel(ctx context.Context, uid int64, state panel, text string, rows [][]choice, parseHTML, refresh bool) error {
+	nonce := state.version
+	var err error
+	if !refresh {
+		nonce, err = pgstore.NewToken(5)
+		if err != nil {
+			return err
+		}
 	}
 	state.version, state.until, state.actions = nonce, time.Now().Add(10*time.Minute), make(map[string]string)
 	keyboard := make([][]telegram.Params, 0, len(rows))

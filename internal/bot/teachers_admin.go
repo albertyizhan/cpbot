@@ -110,7 +110,10 @@ func (b *Bot) teacherAdminInput(ctx context.Context, uid int64, state panel, tex
 		}
 		entry.Photos = append(entry.Photos, photos[len(photos)-1].FileID)
 		state.teacher = &entry
-		return true, b.teacherPhotos(ctx, uid, state)
+		// Keep each received photo even if Telegram fails to refresh the count.
+		state.until = time.Now().Add(10 * time.Minute)
+		b.panels[uid] = state
+		return true, b.teacherPhotos(ctx, uid, state, true)
 	case "admin.trashdays":
 		days, err := strconv.Atoi(text)
 		if err != nil || days < 1 || days > 3650 {
@@ -502,8 +505,11 @@ func (b *Bot) teacherFormAction(ctx context.Context, uid int64, state panel, kin
 			return b.setProfileField(ctx, uid, state, arg, "")
 		}
 	case "admin.tphotos":
-		return b.teacherPhotos(ctx, uid, state)
+		return b.teacherPhotos(ctx, uid, state, false)
 	case "admin.tview":
+		if len(state.teacher.Photos) == 0 {
+			return pgstore.UserError("还没有上传图片。")
+		}
 		for _, id := range state.teacher.Photos {
 			if err := b.api.Call(ctx, "sendPhoto", telegram.Params{"chat_id": uid, "photo": id}, nil); err != nil {
 				return err
@@ -514,15 +520,14 @@ func (b *Bot) teacherFormAction(ctx context.Context, uid int64, state panel, kin
 	return b.teacherForm(ctx, uid, state)
 }
 
-func (b *Bot) teacherPhotos(ctx context.Context, uid int64, state panel) error {
+func (b *Bot) teacherPhotos(ctx context.Context, uid int64, state panel, refresh bool) error {
 	state.input = "admin.tphotos"
-	n := len(state.teacher.Photos)
-	var rows [][]choice
-	if n > 0 {
-		rows = append(rows, []choice{{"查看图片", "admin.tview"}, {"清空图片", "admin.tclear:photos"}})
+	rows := [][]choice{
+		{{"查看图片", "admin.tview"}, {"清空图片", "admin.tclear:photos"}},
+		{{"返回资料列表", "admin.tform"}},
 	}
-	rows = append(rows, []choice{{"返回资料列表", "admin.tform"}})
-	return b.show(ctx, uid, state, fmt.Sprintf("图片资料 · %d 张\n请以照片形式发送，最多 50 张。点「完成输入」后，全部照片将显示在老师专帖频道。", n), rows)
+	text := fmt.Sprintf("图片资料 · %d 张\n可一次发送相册，也可逐张上传，最多 50 张。确认张数后返回资料列表，点「完成输入」同步到老师专帖频道。", len(state.teacher.Photos))
+	return b.showPanel(ctx, uid, state, text, rows, false, refresh)
 }
 
 func (b *Bot) setProfileField(ctx context.Context, uid int64, state panel, key, value string) error {

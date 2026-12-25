@@ -83,6 +83,15 @@ def exercise_runtime(base, source, sql, dsn, image):
                 params = json.loads(payload)
             with condition:
                 event = {'method': method, 'params': params}
+                if method == 'editMessageText' and params.get('text', '').startswith('图片资料 · 3 张'):
+                    event['error'] = 502
+                    events.append(event)
+                    condition.notify_all()
+                    with (base / 'bot-runtime-api.jsonl').open('a', encoding='utf-8') as out:
+                        out.write(json.dumps(event, ensure_ascii=False) + '\n')
+                    self.send_response(502)
+                    self.end_headers()
+                    return
                 if rate_limits and rate_limits[0][0](method, params):
                     _, retry_after = rate_limits.popleft()
                     event['error'] = 429
@@ -405,17 +414,24 @@ def exercise_runtime(base, source, sql, dsn, image):
             form = fill(form, '联系', '@new_teacher_b')
             form = fill(form, '双向', '未提供')
             form = fill(form, '价格', '2000')
-            panel_for(click(form, '图片资料')[0], '图片资料 · 0 张')
+            photos = panel_for(click(form, '图片资料')[0], '图片资料 · 0 张')
             panel_for(private('不是照片'), '请以照片形式发送图片')
-            panel_for(private(photo=[{'file_id': 'small'}, {'file_id': 'large'}]), '图片资料 · 1 张')
-            photos = panel_for(private(photo=[{'file_id': 'second'}]), '图片资料 · 2 张')
+            album = ['large', 'second', 'third', 'fourth', 'fifth']
+            with condition:
+                start = len(events)
+                for i, photo in enumerate(album):
+                    private(photo=[{'file_id': f'small-{i}'}, {'file_id': photo}],
+                            media_group_id='teacher-album', message_id=2000 + i)
+            wait_for(lambda e: e.get('error') == 502 and e['params']['text'].startswith('图片资料 · 3 张'), start)
+            panel_for(start, '图片资料 · 5 张')
+            # A click already in flight from the photo screen remains valid.
             form = panel_for(click(photos, '返回资料列表')[0], '各项均可选填')
-            assert labels(form)[:5] == ['✅ 地区', '✅ 联系', '✅ 双向', '✅ 价格', '✅ 图片资料（2 张）']
+            assert labels(form)[:5] == ['✅ 地区', '✅ 联系', '✅ 双向', '✅ 价格', '✅ 图片资料（5 张）']
             detail = panel_for(click(form, '完成输入')[0], '老师资料已保存')
             form = panel_for(click(detail, '修改资料')[0], '各项均可选填')
-            photos = panel_for(click(form, '✅ 图片资料（2 张）')[0], '图片资料 · 2 张')
+            photos = panel_for(click(form, '✅ 图片资料（5 张）')[0], '图片资料 · 5 张')
             start, _ = click(photos, '查看图片')
-            for photo in ('large', 'second'):
+            for photo in album:
                 wait_for(lambda e: e['method'] == 'sendPhoto' and e['params'].get('photo') == photo and e['params']['chat_id'] == 1, start)
             form = panel_for(click(photos, '返回资料列表')[0], '各项均可选填')
             price = panel_for(click(form, '✅ 价格')[0], '请发送「价格」')
@@ -455,7 +471,7 @@ def exercise_runtime(base, source, sql, dsn, image):
             tid_b = int(sql('runtime', "SELECT id FROM cpbot.teachers WHERE name='新增乙'"))
             post_b = wait_for(lambda e: e['method'] == 'sendRichMessage' and e['params'].get('chat_id') == -1000001, resume)
             gallery, body, link = post_b['params']['rich_message']['blocks']
-            assert gallery['type'] == 'collage' and [item['photo']['media'] for item in gallery['blocks']] == ['large', 'second']
+            assert gallery['type'] == 'collage' and [item['photo']['media'] for item in gallery['blocks']] == album
             assert '👱‍♀️艺名：新增乙' in body['text'] and body['text'].endswith('💲价格：2500\n\n【综合评分】暂无')
             assert link['text']['url'] == f'https://t.me/review_bot?start=c1_review_{tid_b}'
             assert post_b['params']['reply_markup'] == {'inline_keyboard': []}
@@ -575,7 +591,7 @@ def exercise_runtime(base, source, sql, dsn, image):
             assert exported['teacher_trash_days'] == 73
             exported_teacher = next(row for row in exported['tables']['teachers'] if row['name'] == '新增乙')
             assert exported_teacher['publish_profile_photos'] is True
-            assert exported_teacher['profile_photos'] == ['large', 'second']
+            assert exported_teacher['profile_photos'] == album
             assert [exported_teacher[key] for key in ('region', 'contact', 'bidirectional', 'price')] == [
                 '九龙', '@new_teacher_b', '未提供', '2500']
             text_attempt = next(row for row in exported['tables']['jobs'] if row['generation'] == 20261129)
@@ -654,7 +670,7 @@ def exercise_runtime(base, source, sql, dsn, image):
             panel_for(private('/admin', user=555), '当前没有可管理的集群', user=555)
 
             # Old JSON has no new settings or cleanup target column. Preserve current values.
-            assert sql('runtime', "SELECT price,profile_photos FROM cpbot.teachers WHERE name='新增乙'") == '2500|{large,second}'
+            assert sql('runtime', "SELECT price,profile_photos FROM cpbot.teachers WHERE name='新增乙'") == '2500|{large,second,third,fourth,fifth}'
             legacy = {k: v for k, v in exported.items() if k not in ('admin_policy', 'teacher_trash_days')}
             for row in legacy['tables']['teachers']:
                 for field in ('region', 'contact', 'bidirectional', 'price', 'profile_photos', 'publish_profile_photos'):
