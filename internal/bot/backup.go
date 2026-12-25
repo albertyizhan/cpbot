@@ -352,7 +352,7 @@ func prepareRecord(table string, row backupRecord, cid int64, definitions map[st
 	}
 	result["cluster_id"] = rawJSON(cid)
 	if table == "teachers" {
-		for _, key := range []string{"username", "deleted_at", "region", "contact", "bidirectional", "price"} {
+		for _, key := range []string{"username", "deleted_at", "region", "contact", "bidirectional", "price", "profile_photos"} {
 			if result[key] == nil {
 				result[key] = rawJSON(nil)
 			}
@@ -401,6 +401,16 @@ func prepareRecord(table string, row backupRecord, cid int64, definitions map[st
 			var value string
 			if json.Unmarshal(raw, &value) != nil {
 				return bad()
+			}
+		case "ARRAY":
+			var ids []string
+			if table != "teachers" || column != "profile_photos" || json.Unmarshal(raw, &ids) != nil {
+				return bad()
+			}
+			for _, id := range ids {
+				if strings.TrimSpace(id) == "" {
+					return bad()
+				}
 			}
 		case "jsonb":
 			value, err := recordText(result, column)

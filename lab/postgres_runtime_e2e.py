@@ -353,13 +353,25 @@ def exercise_runtime(base, source, sql, dsn, image):
             start, _ = click(prompt, '取消 / 返回')
             panel_for(start, '请发送一位老师')
             prompt = panel_for(private('新增甲'), '👱‍♀️艺名：新增甲')
-            panel_for(private('地区：香港\n联系：@waitingteacher\n双向：是'), '请填写“价格”')
-            panel_for(private('艺名：其他老师\n地区：香港\n联系：@waitingteacher\n双向：是\n价格：1000'), '艺名须与上一步')
-            panel_for(private('地区：香港\n地区：九龙\n联系：@waitingteacher\n双向：是\n价格：1000'), '重复')
-            panel_for(private('地区：' + '长' * 1500), '最多 1500 字')
+            def labels(form):
+                rows = form['params']['reply_markup']['inline_keyboard']
+                assert all(len(row) == 1 for row in rows)
+                return [row[0]['text'] for row in rows]
+
+            def fill(form, label, value):
+                panel_for(click(form, label)[0], '请发送「')
+                return panel_for(private(value), '各项均可选填')
+
+            assert labels(prompt) == ['地区', '联系', '双向', '价格', '图片资料', '取消 / 返回', '完成输入']
+            panel_for(click(prompt, '地区')[0], '请发送「地区」')
+            panel_for(private('长' * 1501), '最多 1500 字')
+            form = panel_for(private('香港 <九龙>'), '各项均可选填')
+            assert labels(form)[0] == '✅ 地区'
+            form = fill(form, '联系', 'https://example.invalid/a;b?x=1&y=2\n@waitingteacher')
+            form = fill(form, '双向', '是')
+            form = fill(form, '价格', '1000')
             assert sql('runtime', "SELECT count(*) FROM cpbot.teachers WHERE name IN ('新增甲','新增乙','取消老师')") == '0'
-            profile_a = '👱‍♀️艺名：新增甲\n\n📫地区：香港 <九龙>\n\n💌联系：https://example.invalid/a;b?x=1&y=2\n@waitingteacher\n\n🪅双向；是\n\n💲价格：1000'
-            admin = panel_for(private(profile_a), '老师已添加')
+            admin = panel_for(click(form, '完成输入')[0], '老师已添加')
             assert sql('runtime', "SELECT region,contact,bidirectional,price FROM cpbot.teachers WHERE name='新增甲'") == (
                 '香港 <九龙>|https://example.invalid/a;b?x=1&y=2\n@waitingteacher|是|1000')
             # Contact text is independent of the optional teacher account binding.
@@ -367,9 +379,8 @@ def exercise_runtime(base, source, sql, dsn, image):
             start, _ = click(admin, '➕ 添加老师')
             panel_for(start, '请发送一位老师')
             panel_for(private('新增甲'), '此老师名称已经存在')
-            panel_for(private('新增乙'), '👱‍♀️艺名：新增乙')
-            profile_b = '地区:九龙\n联系:@new_teacher_b\n双向:未提供\n价格:2000'
-            admin = panel_for(private(profile_b), '老师已添加')
+            form = panel_for(private('新增乙'), '👱‍♀️艺名：新增乙')
+            admin = panel_for(click(form, '完成输入')[0], '老师已添加')
             start, _ = click(admin, '👩‍🏫 老师列表')
             roster = panel_for(start, '老师列表')
             teacher_a = next(button['text'] for row in roster['params']['reply_markup']['inline_keyboard']
@@ -388,8 +399,30 @@ def exercise_runtime(base, source, sql, dsn, image):
             start, _ = click(roster, new_teacher)
             detail = panel_for(start, '车评用户名：暂无')
             start, _ = click(detail, '修改资料')
-            panel_for(start, '👱‍♀️艺名：新增乙')
-            detail = panel_for(private(profile_b.replace('2000', '2500')), '老师资料已保存')
+            form = panel_for(start, '👱‍♀️艺名：新增乙')
+            assert not any(label.startswith('✅') for label in labels(form))
+            form = fill(form, '地区', '九龙')
+            form = fill(form, '联系', '@new_teacher_b')
+            form = fill(form, '双向', '未提供')
+            form = fill(form, '价格', '2000')
+            panel_for(click(form, '图片资料')[0], '图片资料 · 0 张')
+            panel_for(private('不是照片'), '请以照片形式发送图片')
+            panel_for(private(photo=[{'file_id': 'small'}, {'file_id': 'large'}]), '图片资料 · 1 张')
+            photos = panel_for(private(photo=[{'file_id': 'second'}]), '图片资料 · 2 张')
+            form = panel_for(click(photos, '返回资料列表')[0], '各项均可选填')
+            assert labels(form)[:5] == ['✅ 地区', '✅ 联系', '✅ 双向', '✅ 价格', '✅ 图片资料（2 张）']
+            detail = panel_for(click(form, '完成输入')[0], '老师资料已保存')
+            form = panel_for(click(detail, '修改资料')[0], '各项均可选填')
+            photos = panel_for(click(form, '✅ 图片资料（2 张）')[0], '图片资料 · 2 张')
+            start, _ = click(photos, '查看图片')
+            for photo in ('large', 'second'):
+                wait_for(lambda e: e['method'] == 'sendPhoto' and e['params'].get('photo') == photo and e['params']['chat_id'] == 1, start)
+            form = panel_for(click(photos, '返回资料列表')[0], '各项均可选填')
+            price = panel_for(click(form, '✅ 价格')[0], '请发送「价格」')
+            form = panel_for(click(price, '清空此项')[0], '各项均可选填')
+            assert labels(form)[3] == '价格'
+            form = fill(form, '价格', '2500')
+            detail = panel_for(click(form, '完成输入')[0], '老师资料已保存')
             assert '💲价格：2500' in detail['params']['text']
             start, _ = click(detail, '绑定本人账号（可选）')
             panel_for(start, '发送老师的 Telegram 数字 ID')
@@ -540,6 +573,7 @@ def exercise_runtime(base, source, sql, dsn, image):
             assert exported['admin_policy'] == expected_policy
             assert exported['teacher_trash_days'] == 73
             exported_teacher = next(row for row in exported['tables']['teachers'] if row['name'] == '新增乙')
+            assert exported_teacher['profile_photos'] == ['large', 'second']
             assert [exported_teacher[key] for key in ('region', 'contact', 'bidirectional', 'price')] == [
                 '九龙', '@new_teacher_b', '未提供', '2500']
             text_attempt = next(row for row in exported['tables']['jobs'] if row['generation'] == 20261129)
@@ -618,10 +652,10 @@ def exercise_runtime(base, source, sql, dsn, image):
             panel_for(private('/admin', user=555), '当前没有可管理的集群', user=555)
 
             # Old JSON has no new settings or cleanup target column. Preserve current values.
-            assert sql('runtime', "SELECT price FROM cpbot.teachers WHERE name='新增乙'") == '2500'
+            assert sql('runtime', "SELECT price,profile_photos FROM cpbot.teachers WHERE name='新增乙'") == '2500|{large,second}'
             legacy = {k: v for k, v in exported.items() if k not in ('admin_policy', 'teacher_trash_days')}
             for row in legacy['tables']['teachers']:
-                for field in ('region', 'contact', 'bidirectional', 'price'):
+                for field in ('region', 'contact', 'bidirectional', 'price', 'profile_photos'):
                     row.pop(field, None)
             for row in legacy['tables']['jobs']:
                 row.pop('target_message', None)
@@ -638,7 +672,7 @@ def exercise_runtime(base, source, sql, dsn, image):
             assert json.loads(sql('runtime', "SELECT value FROM cpbot.settings WHERE (cluster_id,key)=(1,'admin_policy')")) == expected_policy
             assert len(list((Path(source).parent/'recovery').glob('before-import-*.json'))) == 2
 
-            assert sql('runtime', "SELECT region IS NULL AND contact IS NULL AND bidirectional IS NULL AND price IS NULL FROM cpbot.teachers WHERE name='新增乙'") == 't'
+            assert sql('runtime', "SELECT region IS NULL AND contact IS NULL AND bidirectional IS NULL AND price IS NULL AND profile_photos IS NULL FROM cpbot.teachers WHERE name='新增乙'") == 't'
 
             # Delete a teacher while a feed photo result is unknown. Purge is
             # denied both before confirmation and before the new cleanup runs.

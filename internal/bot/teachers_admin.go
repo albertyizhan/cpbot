@@ -14,6 +14,7 @@ import (
 	"cpbot/internal/pgstore"
 	"cpbot/internal/publish"
 	"cpbot/internal/teacherprofile"
+	"cpbot/internal/telegram"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 )
@@ -23,6 +24,7 @@ type teacherEntry struct {
 	User     *int64
 	Username *string
 	Profile  teacherprofile.Profile
+	Photos   []string
 }
 
 func (b *Bot) teacherAdminAction(ctx context.Context, uid int64, state panel, kind, arg string) (bool, error) {
@@ -34,18 +36,20 @@ func (b *Bot) teacherAdminAction(ctx context.Context, uid int64, state panel, ki
 		return true, b.teacherDetail(ctx, uid, state, id, "")
 	case "admin.teachernew", "admin.teacherbatch":
 		state.teacher = nil
-		return true, b.promptAdmin(ctx, uid, state, "admin.teachernew", "请发送一位老师的名称（1～80 字）。下一步填写地区、联系、双向和价格。", "admin")
+		return true, b.promptAdmin(ctx, uid, state, "admin.teachernew", "请发送一位老师的名称（1～80 字）。其余资料均可选填。", "admin")
 	case "admin.tprofile":
-		var name string
-		if err := b.db.QueryRow(ctx, `SELECT name FROM cpbot.teachers WHERE (cluster_id,id)=($1,$2) AND deleted_at IS NULL`, state.cluster, id).Scan(&name); err != nil {
-			if errors.Is(err, pgx.ErrNoRows) {
-				return true, pgstore.UserError("老师不存在或已进入回收站。")
-			}
+		var t teacherEntry
+		err := b.db.QueryRow(ctx, `SELECT name,coalesce(region,''),coalesce(contact,''),coalesce(bidirectional,''),coalesce(price,''),profile_photos FROM cpbot.teachers WHERE (cluster_id,id)=($1,$2) AND deleted_at IS NULL`, state.cluster, id).Scan(&t.Name, &t.Profile.Region, &t.Profile.Contact, &t.Profile.Bidirectional, &t.Profile.Price, &t.Photos)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return true, pgstore.UserError("老师不存在或已进入回收站。")
+		}
+		if err != nil {
 			return true, err
 		}
-		state.object = id
-		state.teacher = &teacherEntry{Name: name}
-		return true, b.promptAdmin(ctx, uid, state, "admin.tprofile", teacherProfilePrompt(name), fmt.Sprintf("admin.teacher:%d", id))
+		state.object, state.teacher = id, &t
+		return true, b.teacherForm(ctx, uid, state)
+	case "admin.tform", "admin.tfield", "admin.tclear", "admin.tphotos", "admin.tview", "admin.tsave":
+		return true, b.teacherFormAction(ctx, uid, state, kind, arg)
 	case "admin.trashdays":
 		return true, b.promptAdmin(ctx, uid, state, kind, "请发送保留天数（1～3650）。", "admin.trash:0")
 	case "admin.trename", "admin.tbind", "admin.tusername":
@@ -79,52 +83,29 @@ func (b *Bot) teacherAdminAction(ctx context.Context, uid int64, state panel, ki
 	return false, nil
 }
 
-func (b *Bot) teacherAdminInput(ctx context.Context, uid int64, state panel, text string) (bool, error) {
+func (b *Bot) teacherAdminInput(ctx context.Context, uid int64, state panel, text string, photos []telegram.Photo) (bool, error) {
+	if key, ok := strings.CutPrefix(state.input, "admin.tfield:"); ok {
+		if text == "" {
+			return true, pgstore.UserError("请发送文字，或返回资料列表。")
+		}
+		return true, b.setProfileField(ctx, uid, state, key, text)
+	}
 	switch state.input {
 	case "admin.teachernew":
 		entry := teacherEntry{Name: text}
 		if err := validateNewTeacher(ctx, b.db, state.cluster, entry.Name); err != nil {
 			return true, err
 		}
-		state.teacher = &entry
-		return true, b.promptAdmin(ctx, uid, state, "admin.teacherprofile", teacherProfilePrompt(text), "admin.teachernew")
-	case "admin.teacherprofile", "admin.tprofile":
-		if state.teacher == nil {
-			return true, pgstore.UserError("请重新进入添加老师或修改资料。")
-		}
-		profile, err := teacherprofile.Parse(text, state.teacher.Name)
-		if err != nil {
-			return true, pgstore.UserError(err.Error())
-		}
-		if state.input == "admin.tprofile" {
-			err = pgx.BeginFunc(ctx, b.db, func(tx pgx.Tx) error {
-				tag, err := tx.Exec(ctx, `UPDATE cpbot.teachers SET region=$3,contact=$4,bidirectional=$5,price=$6
-					WHERE (cluster_id,id)=($1,$2) AND deleted_at IS NULL`, state.cluster, state.object,
-					profile.Region, profile.Contact, profile.Bidirectional, profile.Price)
-				if err != nil {
-					return err
-				}
-				if tag.RowsAffected() != 1 {
-					return pgstore.UserError("老师不存在或已进入回收站。")
-				}
-				if err := queueTeacherSummary(ctx, tx, state.cluster, state.object); err != nil {
-					return err
-				}
-				return logAction(ctx, tx, state.cluster, uid, "修改老师资料", state.object)
-			})
-			if err != nil {
-				return true, err
-			}
-			state.teacher = nil
-			return true, b.teacherDetail(ctx, uid, state, state.object, "老师资料已保存。")
+		state.object, state.teacher = 0, &entry
+		return true, b.teacherForm(ctx, uid, state)
+	case "admin.tphotos":
+		if len(photos) == 0 {
+			return true, pgstore.UserError("请以照片形式发送图片。")
 		}
 		entry := *state.teacher
-		entry.Profile = profile
-		if err := b.addTeacher(ctx, state.cluster, uid, entry); err != nil {
-			return true, err
-		}
-		state.teacher = nil
-		return true, b.adminPanel(ctx, uid, state, "老师已添加。")
+		entry.Photos = append(entry.Photos, photos[len(photos)-1].FileID)
+		state.teacher = &entry
+		return true, b.teacherPhotos(ctx, uid, state)
 	case "admin.trashdays":
 		days, err := strconv.Atoi(text)
 		if err != nil || days < 1 || days > 3650 {
@@ -185,9 +166,10 @@ func (b *Bot) teacherDetail(ctx context.Context, uid int64, state panel, id int6
 	var t teacherEntry
 	var deleted *float64
 	var handle string
-	err := b.db.QueryRow(ctx, `SELECT t.name,t.user_id,t.username,t.deleted_at,coalesce(t.region,''),coalesce(t.contact,''),coalesce(t.bidirectional,''),coalesce(t.price,''),`+teacherprofile.Username+
+	var photoCount *int
+	err := b.db.QueryRow(ctx, `SELECT t.name,t.user_id,t.username,t.deleted_at,coalesce(t.region,''),coalesce(t.contact,''),coalesce(t.bidirectional,''),coalesce(t.price,''),cardinality(t.profile_photos),`+teacherprofile.Username+
 		` FROM cpbot.teachers t`+teacherprofile.JoinPeople+`WHERE (t.cluster_id,t.id)=($1,$2)`, state.cluster, id).
-		Scan(&t.Name, &t.User, &t.Username, &deleted, &t.Profile.Region, &t.Profile.Contact, &t.Profile.Bidirectional, &t.Profile.Price, &handle)
+		Scan(&t.Name, &t.User, &t.Username, &deleted, &t.Profile.Region, &t.Profile.Contact, &t.Profile.Bidirectional, &t.Profile.Price, &photoCount, &handle)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return pgstore.UserError("老师不存在。")
 	}
@@ -195,6 +177,9 @@ func (b *Bot) teacherDetail(ctx context.Context, uid int64, state panel, id int6
 		return err
 	}
 	text := fmt.Sprintf("%s\n\n编号：#%d", t.Profile.Text(t.Name), id)
+	if photoCount != nil && *photoCount > 0 {
+		text += fmt.Sprintf("\n图片资料：%d 张", *photoCount)
+	}
 	if t.User != nil {
 		text += fmt.Sprintf("\n已绑定本人账号：%d", *t.User)
 	} else if t.Username != nil {
@@ -257,9 +242,9 @@ func (b *Bot) addTeacher(ctx context.Context, cid, actor int64, entry teacherEnt
 			return err
 		}
 		var tid int64
-		if err := tx.QueryRow(ctx, `INSERT INTO cpbot.teachers(cluster_id,name,region,contact,bidirectional,price)
-			VALUES($1,$2,$3,$4,$5,$6) RETURNING id`, cid, entry.Name,
-			entry.Profile.Region, entry.Profile.Contact, entry.Profile.Bidirectional, entry.Profile.Price).Scan(&tid); err != nil {
+		if err := tx.QueryRow(ctx, `INSERT INTO cpbot.teachers(cluster_id,name,region,contact,bidirectional,price,profile_photos)
+			VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING id`, cid, entry.Name,
+			entry.Profile.Region, entry.Profile.Contact, entry.Profile.Bidirectional, entry.Profile.Price, entry.Photos).Scan(&tid); err != nil {
 			return err
 		}
 		if err := queueTeacherSummary(ctx, tx, cid, tid); err != nil {
@@ -427,7 +412,121 @@ func (b *Bot) purgeTeacher(ctx context.Context, uid, cid, id int64) error {
 	})
 }
 
-func teacherProfilePrompt(name string) string {
-	return "请按以下格式发送这位老师的资料。每项都要填写，未知可填“未提供”，合计最多 1500 字。\n\n" +
-		(teacherprofile.Profile{}).Text(name)
+func (b *Bot) saveTeacherForm(ctx context.Context, uid int64, state panel) error {
+	if state.object == 0 {
+		if err := b.addTeacher(ctx, state.cluster, uid, *state.teacher); err != nil {
+			return err
+		}
+		state.teacher = nil
+		return b.adminPanel(ctx, uid, state, "老师已添加。")
+	}
+	profile := state.teacher.Profile
+	err := pgx.BeginFunc(ctx, b.db, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, `UPDATE cpbot.teachers SET region=$3,contact=$4,bidirectional=$5,price=$6,profile_photos=$7
+					WHERE (cluster_id,id)=($1,$2) AND deleted_at IS NULL`, state.cluster, state.object,
+			profile.Region, profile.Contact, profile.Bidirectional, profile.Price, state.teacher.Photos)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() != 1 {
+			return pgstore.UserError("老师不存在或已进入回收站。")
+		}
+		if err := queueTeacherSummary(ctx, tx, state.cluster, state.object); err != nil {
+			return err
+		}
+		return logAction(ctx, tx, state.cluster, uid, "修改老师资料", state.object)
+	})
+	if err != nil {
+		return err
+	}
+	state.teacher = nil
+	return b.teacherDetail(ctx, uid, state, state.object, "老师资料已保存。")
+}
+
+type profileField struct {
+	label string
+	value *string
+}
+
+func (t *teacherEntry) fields() []profileField {
+	return []profileField{{"地区", &t.Profile.Region}, {"联系", &t.Profile.Contact}, {"双向", &t.Profile.Bidirectional}, {"价格", &t.Profile.Price}}
+}
+
+func (b *Bot) teacherForm(ctx context.Context, uid int64, state panel) error {
+	state.input = ""
+	t := state.teacher
+	var rows [][]choice
+	for _, f := range t.fields() {
+		label := f.label
+		if *f.value != "" {
+			label = "✅ " + label
+		}
+		rows = append(rows, []choice{{label, "admin.tfield:" + f.label}})
+	}
+	photos := "图片资料"
+	if len(t.Photos) > 0 {
+		photos = fmt.Sprintf("✅ 图片资料（%d 张）", len(t.Photos))
+	}
+	back := "admin.teachernew"
+	if state.object != 0 {
+		back = fmt.Sprintf("admin.teacher:%d", state.object)
+	}
+	rows = append(rows, []choice{{photos, "admin.tphotos"}}, []choice{{"取消 / 返回", back}}, []choice{{"完成输入", "admin.tsave"}})
+	return b.show(ctx, uid, state, t.Profile.Text(t.Name)+"\n\n各项均可选填。点选项目填写或修改，点「完成输入」保存。", rows)
+}
+
+func (b *Bot) teacherFormAction(ctx context.Context, uid int64, state panel, kind, arg string) error {
+	switch kind {
+	case "admin.tsave":
+		return b.saveTeacherForm(ctx, uid, state)
+	case "admin.tfield":
+		state.input = "admin.tfield:" + arg
+		rows := [][]choice{{{"清空此项", "admin.tclear:" + arg}}, {{"返回资料列表", "admin.tform"}}}
+		return b.show(ctx, uid, state, "请发送「"+arg+"」的内容，支持换行。", rows)
+	case "admin.tclear":
+		if arg == "photos" {
+			entry := *state.teacher
+			entry.Photos = nil
+			state.teacher = &entry
+		} else {
+			return b.setProfileField(ctx, uid, state, arg, "")
+		}
+	case "admin.tphotos":
+		return b.teacherPhotos(ctx, uid, state)
+	case "admin.tview":
+		for _, id := range state.teacher.Photos {
+			if err := b.api.Call(ctx, "sendPhoto", telegram.Params{"chat_id": uid, "photo": id}, nil); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	return b.teacherForm(ctx, uid, state)
+}
+
+func (b *Bot) teacherPhotos(ctx context.Context, uid int64, state panel) error {
+	state.input = "admin.tphotos"
+	n := len(state.teacher.Photos)
+	var rows [][]choice
+	if n > 0 {
+		rows = append(rows, []choice{{"查看图片", "admin.tview"}, {"清空图片", "admin.tclear:photos"}})
+	}
+	rows = append(rows, []choice{{"返回资料列表", "admin.tform"}})
+	return b.show(ctx, uid, state, fmt.Sprintf("图片资料 · %d 张\n请以照片形式发送，可连续上传多张。图片仅供管理员查看。", n), rows)
+}
+
+func (b *Bot) setProfileField(ctx context.Context, uid int64, state panel, key, value string) error {
+	entry := *state.teacher
+	total := 0
+	for _, f := range entry.fields() {
+		if f.label == key {
+			*f.value = value
+		}
+		total += utf8.RuneCountInString(*f.value)
+	}
+	if total > 1500 || strings.ContainsRune(value, '\x00') {
+		return pgstore.UserError("老师资料合计最多 1500 字，且不能包含空字符。")
+	}
+	state.teacher = &entry
+	return b.teacherForm(ctx, uid, state)
 }

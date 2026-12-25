@@ -90,6 +90,7 @@ CREATE TABLE teachers (
     contact text,
     bidirectional text,
     price text,
+    profile_photos text[],
     deleted_at double precision,
     PRIMARY KEY (cluster_id, id),
     UNIQUE (cluster_id, user_id)

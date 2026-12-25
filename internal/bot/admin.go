@@ -242,7 +242,7 @@ func (b *Bot) adminInput(ctx context.Context, message telegram.Message, state pa
 		}
 		return b.jobList(ctx, uid, state, 0)
 	}
-	if handled, err := b.teacherAdminInput(ctx, uid, state, text); handled {
+	if handled, err := b.teacherAdminInput(ctx, uid, state, text, message.Photos); handled {
 		return err
 	}
 	if handled, err := b.bindingInput(ctx, uid, state, text); handled {

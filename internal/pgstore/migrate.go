@@ -49,7 +49,8 @@ func Upgrade(ctx context.Context, db *pgx.Conn) error {
 			ADD COLUMN IF NOT EXISTS region text,
 			ADD COLUMN IF NOT EXISTS contact text,
 			ADD COLUMN IF NOT EXISTS bidirectional text,
-			ADD COLUMN IF NOT EXISTS price text`)
+			ADD COLUMN IF NOT EXISTS price text,
+			ADD COLUMN IF NOT EXISTS profile_photos text[]`)
 		return err
 	})
 }
