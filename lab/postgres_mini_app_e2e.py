@@ -203,6 +203,39 @@ def main():
         get('/api/reviews/2/1/proof', init_data(uid=44), code=404)
         checks['local_proofs_inline_and_legacy_without_telegram'] = 'passed'
         checks['proof_auth_cluster_withdrawal_and_missing_file'] = 'passed'
+        # Apply the schema-1 upgrade while the reader is live. A format change
+        # preserves access to a real published body and proof, not all old copies.
+        sql((schema / 'cleanup_jobs.sql').read_text() + """
+            INSERT INTO cpbot.chat_ownership VALUES(-100345,1),(-100346,1);
+            INSERT INTO cpbot.bindings(id,cluster_id,mode,chat_id,discussion,title)
+                VALUES(4,1,'thread',-100345,-100346,'专帖');
+            INSERT INTO cpbot.posts(cluster_id,binding,teacher,message,generation,history_from)
+                VALUES(1,4,1,555,3,1);
+            INSERT INTO cpbot.publications(cluster_id,binding,review,generation,message,chat_id,photo)
+                VALUES(1,4,5,1,876,-100346,true);
+        """)
+        retained = next(i for i in get(teacher, signed)['items'] if i['id'] == '5')
+        assert retained['link'].endswith('/346/876') and retained['text'] == '发布暂缓的内容' and retained['hasProof']
+        assert get('/api/reviews/1/5/proof', signed) == image
+        sql('UPDATE cpbot.publications SET missing=true WHERE (binding,review) IN ((4,5),(1,3));')
+        directory = {i['id']: i for i in get(teacher, signed)['items']}
+        assert not any(key in directory['5'] for key in ('link', 'text', 'hasProof'))
+        # Both feed copies of review 3 were published as photos. Only the
+        # first is gone; proof availability must follow the remaining copy.
+        assert directory['3']['link'].endswith('/124/903') and directory['3']['hasProof'], directory['3']
+        assert get(proof, signed) == image
+        sql('UPDATE cpbot.publications SET photo=false WHERE (binding,review)=(3,3);')
+        text_only = next(i for i in get(teacher, signed)['items'] if i['id'] == '3')
+        assert text_only['link'].endswith('/124/903') and not text_only.get('hasProof')
+        get(proof, signed, code=404)
+        get('/api/reviews/1/5/proof', signed, code=404)
+        checks['missing_copy_hidden_and_alternative_feed_used'] = 'passed'
+        sql('UPDATE cpbot.publications SET missing=false; UPDATE cpbot.publications SET photo=true WHERE (binding,review)=(3,3); '
+            'UPDATE cpbot.posts SET history_from=NULL,generation=4 WHERE binding=4;')
+        rebuilding = next(i for i in get(teacher, signed)['items'] if i['id'] == '5')
+        assert not any(key in rebuilding for key in ('link', 'text', 'hasProof'))
+        get('/api/reviews/1/5/proof', signed, code=404)
+        checks['retained_discussion_visible_until_actual_rebuild'] = 'passed'
         (out / 'live.sql').write_text(LIVE)
         def publish_live(*_):
             if 'new_review_visible_without_restart' in checks:

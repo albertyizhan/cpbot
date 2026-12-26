@@ -82,7 +82,8 @@ def exercise(base, source, command, sql, dsn):
     try:
         # Upgrade the common installed schema: photos already exist, cleanup
         # target metadata does not. Re-running startup remains safe.
-        q('ALTER TABLE cpbot.jobs DROP COLUMN target_message')
+        q('ALTER TABLE cpbot.jobs DROP COLUMN target_message; ALTER TABLE cpbot.posts DROP COLUMN history_from; '
+          'ALTER TABLE cpbot.publications DROP COLUMN missing')
         drive({'operation': 'upgrade'}, {'operation': 'upgrade'})
         assert q("SELECT count(*) FROM information_schema.columns WHERE table_schema='cpbot' AND table_name='jobs' AND column_name='target_message'") == '1'
         proof_id = int(q("SELECT id FROM cpbot.jobs WHERE cluster_id=1 AND kind='proof'"))
@@ -159,12 +160,32 @@ def exercise(base, source, command, sql, dsn):
             assert '💲价格：1200' in calls[0]['params']['media'][0]['caption']
         assert q('SELECT message,root FROM cpbot.posts WHERE cluster_id=1') == '601|'
 
+        # The 9+2 covers are separate paced requests, including after a no-op.
+        q("INSERT INTO cpbot.jobs(cluster_id,kind,binding,teacher,generation) VALUES(1,'summary',1,1,9011)")
+        _, calls = drive(timed('tick', 14), timed('tick', 15), expected=[
+            failure('editMessageCaption', 400, 'Bad Request: message is not modified')])
+        assert calls[0]['params']['message_id'] == 601
+        assert q("SELECT state,target_message FROM cpbot.jobs WHERE kind='caption'") == 'pending|610'
+        _, calls = drive(timed('tick', 16), expected=[success('editMessageCaption', True)])
+        assert calls[0]['params']['message_id'] == 610
+        q("INSERT INTO cpbot.jobs(cluster_id,kind,binding,teacher,generation) VALUES(1,'summary',1,1,9012)")
+        _, calls = drive(timed('tick', 18), timed('tick', 20), expected=[
+            failure('editMessageCaption', 502, 'Bad Gateway'), success('editMessageCaption', True)])
+        assert [c['params']['message_id'] for c in calls] == [601, 610]
+        first_cover = int(q("SELECT id FROM cpbot.jobs WHERE kind='summary' AND generation=9012 AND state='uncertain'"))
+        drive({'operation': 'confirm', 'cluster': 1, 'job': first_cover, 'remote_id': 601})
+
         q("UPDATE cpbot.teachers SET profile_photos=NULL WHERE (cluster_id,id)=(1,1)")
         drive({'operation': 'recover'})
         _, calls = drive(timed('tick', 14), expected=[
             failure('deleteMessage', 400, "Bad Request: message can't be deleted"),
             success('editMessageMedia', {'message_id': 611})])
         assert calls[-1]['params']['message_id'] == 611
+        # Interleave a higher-priority inspection with the partially deleted album.
+        q("INSERT INTO cpbot.jobs(cluster_id,kind,binding,teacher,generation) VALUES(1,'checkpost',1,1,20261124)")
+        drive(timed('tick', 14))
+        assert q("SELECT state FROM cpbot.jobs WHERE cluster_id=1 AND kind='checkpost'") == 'done'
+        assert q("SELECT jsonb_array_length(profile_album->'messages') FROM cpbot.posts WHERE cluster_id=1") == '10'
         for _ in range(10):
             drive(timed('tick', 14), expected=[success('deleteMessage', True)])
         _, calls = drive(timed('tick', 14), expected=[success('sendMessage', {'message_id': 700})])
@@ -172,12 +193,12 @@ def exercise(base, source, command, sql, dsn):
         assert q('SELECT message,root FROM cpbot.posts WHERE cluster_id=1') == '700|'
 
         # The independent missing-post/rebuild scenario starts from its original fixture.
-        q("UPDATE cpbot.posts SET message=20,root=30,generation=1 WHERE cluster_id=1; "
+        q("UPDATE cpbot.posts SET message=20,root=30,generation=1,history_from=NULL WHERE cluster_id=1; "
           "UPDATE cpbot.teachers SET price='1000' WHERE (cluster_id,id)=(1,1)")
         q("INSERT INTO cpbot.jobs(cluster_id,kind,binding,teacher,generation) VALUES(1,'checkpost',1,1,20261125)")
         drive(timed('tick', 16), expected=[failure('editMessageText', 400, 'Bad Request: message to edit not found')])
         assert q('SELECT message,root,generation FROM cpbot.posts ORDER BY cluster_id') == '||2\n20|30|1'
-        assert q("SELECT state FROM cpbot.jobs WHERE cluster_id=1 AND kind='checkpost'") == 'superseded'
+        assert q("SELECT state FROM cpbot.jobs WHERE cluster_id=1 AND kind='checkpost' AND generation=20261125") == 'superseded'
         _, calls = drive(timed('tick', 18), timed('tick', 20), expected=[success('sendMessage', {'message_id': 101})])
         assert calls[0]['params']['chat_id'] == -1000001 and 'start=c1_review_1' in calls[0]['params']['text']
         summary = calls[0]['params']
@@ -213,7 +234,8 @@ def exercise(base, source, command, sql, dsn):
         assert calls[0]['params']['message_id'] == 104
         assert q("SELECT photo,message FROM cpbot.publications WHERE (cluster_id,generation)=(1,2)") == 't|104'
         assert q('SELECT cluster_id,generation,message FROM cpbot.proof_publications ORDER BY 1,2') == '1|1|77\n2|1|32'
-        assert q("SELECT count(*) FROM cpbot.audit WHERE action IN ('登记发送结果','确认未发送，重试任务')") == '2'
+        recorded = q("SELECT detail FROM cpbot.audit WHERE action='登记发送结果' ORDER BY id")
+        assert recorded.splitlines() == [str(proof_id), str(first_cover), str(uncertain_id)]
 
         drive(timed('nightly', -1))
         assert q("SELECT count(*) FROM cpbot.settings WHERE key='last_check' AND value='2026-11-25'") == '1'
@@ -391,6 +413,94 @@ def exercise(base, source, command, sql, dsn):
         drive(timed('tick', 16 * 86400 + 12), expected=[success('editMessageText', True)])
         assert q("SELECT state FROM cpbot.jobs WHERE (cluster_id,kind,generation)=(2,'checkpost',20261231)") == 'done'
 
+        # Switch an established thread to an album, retaining 100 published
+        # reviews. Nightly must still backfill an actually unpublished one.
+        q("UPDATE cpbot.bindings SET active=0 WHERE cluster_id=1; "
+          "INSERT INTO cpbot.reviews(cluster_id,id,author,identity,teacher,data,anonymous,status,created,submission) "
+          "SELECT 2,i,author,identity,1,data-'出击证明',anonymous,'accepted',created,'switch-'||i "
+          "FROM cpbot.reviews CROSS JOIN generate_series(2,101) i WHERE (cluster_id,id)=(2,1); "
+          "INSERT INTO cpbot.publications(cluster_id,binding,review,generation,message,chat_id) "
+          "SELECT 2,1,i,1,100+i,-1000102 FROM generate_series(2,100) i; "
+          "UPDATE cpbot.teachers SET profile_photos='{portrait}',publish_profile_photos=true WHERE cluster_id=2")
+        later = 17 * 86400
+        _, calls = drive({'operation': 'recover'}, timed('tick', later), timed('tick', later+2), expected=[
+            success('deleteMessage', True), success('sendPhoto', {'message_id': 900})])
+        assert calls[0]['params']['message_id'] == 20
+        assert q('SELECT history_from,generation,message FROM cpbot.posts WHERE cluster_id=2') == '1|3|900'
+        drive(timed('nightly', later))
+        assert q("SELECT kind,review FROM cpbot.jobs WHERE cluster_id=2 AND state='pending' AND due=0 "
+                 "AND review>0 ORDER BY kind") == 'check|101\ncomment|101'
+        # A queued correction must use the old message, even before the new
+        # root arrives. A missing old message must not rebuild a different post.
+        q("UPDATE cpbot.jobs SET due=1000000000000 WHERE state='pending' AND kind IN ('health','checkpost'); "
+          "INSERT INTO cpbot.jobs(cluster_id,kind,binding,teacher,review,generation) VALUES "
+          "(2,'check',1,1,2,880001),(2,'check',1,1,3,880002)")
+        _, calls = drive(timed('tick', later+4), timed('tick', later+8), expected=[
+            success('editMessageText', True), failure('editMessageText', 400, 'message to edit not found')])
+        assert [c['params']['message_id'] for c in calls] == [102, 103]
+        assert q('SELECT generation FROM cpbot.posts WHERE cluster_id=2') == '3'
+        assert q('SELECT review,missing FROM cpbot.publications WHERE cluster_id=2 AND review IN (2,3) ORDER BY review') == '2|f\n3|t'
+        forward = {'operation': 'forward', 'message': {'is_automatic_forward': True, 'chat': {'id': -1000102},
+                   'message_id': 901, 'forward_origin': {'chat': {'id': -1000002}, 'message_id': 900}}}
+        _, calls = drive(forward, timed('tick', later+12), expected=[success('sendMessage', {'message_id': 902})])
+        assert calls[0]['params']['reply_parameters']['message_id'] == 901
+        assert q('SELECT review FROM cpbot.publications WHERE cluster_id=2 AND generation=3') == '101'
+        drive(timed('nightly', later + 86400))
+        assert q("SELECT count(*) FROM cpbot.jobs WHERE cluster_id=2 AND review=3 AND state='pending'") == '0'
+
+        # Button changes use the original cover or the new one as appropriate.
+        # A missing button target should hide that link, not reset the thread.
+        later += 86400
+        q("UPDATE cpbot.jobs SET due=1000000000000 WHERE state='pending'; "
+          "INSERT INTO cpbot.jobs(cluster_id,kind,binding,teacher,review,generation) VALUES "
+          "(2,'commentbuttons',1,1,2,1),(2,'commentbuttons',1,1,101,3)")
+        _, calls = drive(timed('tick', later), timed('tick', later+4), expected=[
+            success('editMessageReplyMarkup', True), failure('editMessageReplyMarkup', 400, 'message to edit not found')])
+        assert [c['params']['message_id'] for c in calls] == [102, 902]
+        assert q('SELECT generation FROM cpbot.posts WHERE cluster_id=2') == '3'
+        assert q('SELECT missing FROM cpbot.publications WHERE (cluster_id,review)=(2,101)') == 't'
+        q("UPDATE cpbot.jobs SET state='pending',due=0 WHERE cluster_id=2 AND kind='check' AND generation=880002; "
+          "INSERT INTO cpbot.jobs(cluster_id,kind,binding,teacher,review,generation) VALUES (2,'check',1,1,101,880004)")
+        _, calls = drive(timed('tick', later+8), timed('tick', later+12), expected=[
+            failure('editMessageText', 400, 'message is not modified'), success('editMessageText', True)])
+        assert [c['params']['message_id'] for c in calls] == [103, 902]
+        assert q('SELECT count(*) FROM cpbot.publications WHERE cluster_id=2 AND missing') == '0'
+
+        # A blocked, unpublished comment must stop a later comment only while
+        # accepted, including when the first job predates the album switch.
+        q("UPDATE cpbot.jobs SET due=1000000000000 WHERE state='pending'; "
+          "INSERT INTO cpbot.reviews(cluster_id,id,author,identity,teacher,data,anonymous,status,created,submission) "
+          "SELECT 2,i,author,identity,1,data,anonymous,'accepted',created,'blocked-'||i "
+          "FROM cpbot.reviews CROSS JOIN generate_series(102,103) i WHERE (cluster_id,id)=(2,101); "
+          "INSERT INTO cpbot.jobs(cluster_id,kind,binding,teacher,review,generation,state) VALUES "
+          "(2,'comment',1,1,102,1,'blocked'),(2,'comment',1,1,103,3,'pending'),(2,'check',1,1,102,888,'uncertain')")
+        drive(timed('tick', later+16))
+        assert q("SELECT error FROM cpbot.jobs WHERE review=103") == '等待较早评价发布完成'
+        q("UPDATE cpbot.reviews SET status='withdrawn' WHERE (cluster_id,id)=(2,102)")
+        drive({'operation': 'recover'}, timed('tick', later+28), expected=[success('sendMessage', {'message_id': 903})])
+        assert q("SELECT kind,state FROM cpbot.jobs WHERE review=102 ORDER BY kind") == 'check|uncertain\ncomment|superseded'
+        assert q('SELECT message FROM cpbot.publications WHERE cluster_id=2 AND review=103') == '903'
+        unknown = int(q("SELECT id FROM cpbot.jobs WHERE review=102 AND state='uncertain'"))
+        drive({'operation': 'retry', 'cluster': 2, 'job': unknown})
+        assert q(f'SELECT state FROM cpbot.jobs WHERE id={unknown}') == 'superseded'
+
+        # Losing one reply must retire the surviving text post, keep its target
+        # across a restart, and restore normal historical replay on a real rebuild.
+        q("UPDATE cpbot.jobs SET due=1000000000000 WHERE state='pending'; "
+          "UPDATE cpbot.teachers SET profile_photos=NULL WHERE cluster_id=2")
+        drive({'operation': 'recover'}, timed('tick', later+32), timed('tick', later+34),
+              expected=[success('deleteMessage', True), success('sendMessage', {'message_id': 910})])
+        q("UPDATE cpbot.posts SET root=911 WHERE cluster_id=2; "
+          "INSERT INTO cpbot.publications(cluster_id,binding,review,generation,message,chat_id) VALUES (2,1,101,4,912,-1000102); "
+          "INSERT INTO cpbot.jobs(cluster_id,kind,binding,teacher,review,generation) VALUES(2,'check',1,1,101,880003)")
+        drive(timed('tick', later+36), expected=[failure('editMessageText', 400, 'message to edit not found')])
+        assert q('SELECT generation,history_from FROM cpbot.posts WHERE cluster_id=2') == '5|'
+        assert q("SELECT count(*) FROM cpbot.jobs WHERE cluster_id=2 AND kind='comment' AND generation=5 AND state='pending'") == '102'
+        _, calls = drive({'operation': 'recover'}, timed('tick', later+38), timed('tick', later+40), expected=[
+            success('sendMessage', {'message_id': 920}), success('editMessageText', True)])
+        assert calls[1]['params']['message_id'] == 910 and '已失效' in calls[1]['params']['text']
+        assert calls[1]['params']['reply_markup'] == {'inline_keyboard': []}
+
         return ['delete_legacy_post_before_captioned_album_and_retry_after_manual_delete', 'teacher_profile_summary_format_html_escape_and_inline_review_link', 'pending_proof_no_blind_retry', 'admin_remote_id_registration', 'replica_rebuild',
                 'automatic_forward_wait_and_mapping', 'thread_photo_comment_markup', 'single_multipart_photo_and_caption',
                 'telegram_429_and_global_pacing', 'telegram_502_uncertain', 'admin_confirmation_preserves_photo_type',
@@ -404,7 +514,12 @@ def exercise(base, source, command, sql, dsn):
                 'late_historical_post_cleanup_keeps_current_location',
                 'existing_photo_schema_upgrades_cleanup_metadata', 'old_completed_cleanup_reconciled_once',
                 'multi_day_inspection_compaction_preserves_send_cleanup_and_uncertain_records',
-                'http_429_header_preserves_durable_retry_delay']
+                'http_429_header_preserves_durable_retry_delay', 'paced_caption_edits_after_no_change_or_timeout',
+                'inspection_between_album_deletions', 'format_switch_keeps_100_reviews_and_backfills_one',
+                'correct_retained_comment_without_reposting', 'lost_retained_copy_stays_out_of_replay',
+                'button_edits_target_original_message_and_hide_missing_link', 'confirmed_existing_copy_restores_link',
+                'withdrawal_releases_order_without_losing_uncertain', 'withdrawn_retry_retires_unconfirmed_send',
+                'missing_reply_retires_surviving_text_post_and_rebuilds']
     finally:
         server.shutdown()
         server.server_close()

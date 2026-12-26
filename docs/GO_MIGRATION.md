@@ -26,7 +26,7 @@ bash manage.sh migrate-sqlite --source /path/to/copy/cpbot.sqlite3 --check
 
 停服务后执行 `bash manage.sh backup`。归档包含 `cpbot.pgdump`、各集群证明图、配置和 Go 二进制。`pg_dump` 客户端需能连接源 PostgreSQL。后台的 JSON + ZIP 仍可按集群单独导出和恢复。
 
-恢复时将 `cpbot.pgdump` 用 `pg_restore --single-transaction --no-owner --no-acl` 载入新的 cpbot 专用库，再还原同一归档的证明图。归档根目录的 `proofs/` 对应集群 1，`clusters/<编号>/proofs/` 对应其他集群。全库快照若早于最后一次发布，启动前须暂停队列和核对轮询位置、待办任务与 Telegram 消息。归档包含 Token 和业务资料，应妥善保管。
+恢复时将 `cpbot.pgdump` 用 `pg_restore --single-transaction --no-owner --no-acl` 载入新的 cpbot 专用库，再还原同一归档的证明图。归档根目录的 `proofs/` 对应集群 1，`clusters/<编号>/proofs/` 对应其他集群。若其中有隐藏的 `.purge/` 目录，请连同目录一起原样还原。机器人启动时会按数据库引用恢复中断清理前仍需保留的证明图。全库快照若早于最后一次发布，启动前须暂停队列和核对轮询位置、待办任务与 Telegram 消息。归档包含 Token 和业务资料，应妥善保管。
 
 ## 本地验收
 

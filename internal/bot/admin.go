@@ -339,7 +339,7 @@ func (b *Bot) jobDetail(ctx context.Context, user int64, state panel, id int64) 
 		return err
 	}
 	labels := map[string]string{"post": "创建老师主帖", "comment": "发布评价评论", "feed": "频道直发", "summary": "更新总评价", "checkpost": "巡检主帖",
-		"check": "巡检评价", "health": "检查权限", "proof": "发布 / 巡检证明图", "commentbuttons": "更新评论按钮", "redactpost": "清除老师主帖", "gallery": "同步老师相册",
+		"check": "巡检评价", "health": "检查权限", "proof": "发布 / 巡检证明图", "commentbuttons": "更新评论按钮", "redactpost": "清除老师主帖", "gallery": "同步老师相册", "caption": "更新分组相册说明",
 		"redact": "清除评价正文", "redactproof": "清除证明图", "withdraw": "撤下评价正文", "withdrawproof": "撤下证明图"}
 	text := fmt.Sprintf("📤 任务 #%d · %s\n%s\n%s", id, labels[kind], jobStates[status], detail)
 	destination := channel
@@ -397,6 +397,9 @@ func (b *Bot) jobDetail(ctx context.Context, user int64, state panel, id int64) 
 	if kind == "redactpost" && target != nil {
 		location("清理目标主帖", channel, target)
 	}
+	if kind == "caption" {
+		location("分组首图", channel, target)
+	}
 	if mode == "thread" {
 		location("当前频道主帖", channel, post)
 		if discussion != nil {
@@ -424,12 +427,19 @@ func (b *Bot) jobDetail(ctx context.Context, user int64, state panel, id int64) 
 	}
 	var buttons [][]choice
 	if status == "uncertain" {
-		text += "\n请先核对发布目标，确认远端没有收到消息后再重试。"
+		retry := "确认未发送，重试"
+		if reviewStatus == "withdrawn" || reviewStatus == "trashed" {
+			switch kind {
+			case "comment", "check", "proof", "feed", "commentbuttons":
+				retry = "确认未发送，结束任务"
+			}
+		}
+		text += "\n请先核对发布目标与实际发送结果。"
 		if kind == "gallery" {
 			text += "\n如果相册已送达，请先移除本次未登记的图片，再重试。"
 			buttons = append(buttons, []choice{{"核对完毕，重试", fmt.Sprintf("admin.retry:%d", id)}})
 		} else {
-			buttons = append(buttons, []choice{{"确认未发送，重试", fmt.Sprintf("admin.retry:%d", id)}, {"已发送，登记消息 ID", fmt.Sprintf("admin.jobdone:%d", id)}})
+			buttons = append(buttons, []choice{{retry, fmt.Sprintf("admin.retry:%d", id)}, {"已发送，登记消息 ID", fmt.Sprintf("admin.jobdone:%d", id)}})
 		}
 	} else if status == "blocked" {
 		buttons = append(buttons, []choice{{"重试", fmt.Sprintf("admin.retry:%d", id)}})

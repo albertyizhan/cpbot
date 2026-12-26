@@ -215,6 +215,24 @@ func (b *Bot) bindingAction(ctx context.Context, uid int64, state panel, kind, a
 		return true, b.adminPanel(ctx, uid, state, "已取消在群判定目标。")
 	case "admin.sources":
 		return true, b.memberSources(ctx, uid, state, int(id))
+	case "admin.verifytarget":
+		err := pgx.BeginFunc(ctx, b.db, func(tx pgx.Tx) error {
+			policy, err := loadMembership(ctx, tx, state.cluster)
+			if err != nil {
+				return err
+			}
+			if !policy.public || policy.target == nil || *policy.target != id {
+				return pgstore.UserError("成员核验设置已变更，请重新打开成员资格来源。")
+			}
+			if err := setting(ctx, tx, state.cluster, "cluster_member_sources", "[]"); err != nil {
+				return err
+			}
+			return logAction(ctx, tx, state.cluster, uid, "按判定目标核验成员", id)
+		})
+		if err != nil {
+			return true, err
+		}
+		return true, b.memberSources(ctx, uid, state, 0)
 	case "admin.toggle":
 		err := b.toggleSource(ctx, uid, state.cluster, id)
 		if err != nil {
@@ -424,51 +442,59 @@ const memberSourcesSQL = `SELECT DISTINCT ON (chat) chat,title FROM (
 	UNION ALL SELECT chat_id,title FROM cpbot.membership_targets WHERE cluster_id=$1
 ) sources ORDER BY chat,title`
 
-func getSources(ctx context.Context, db interface {
-	QueryRow(context.Context, string, ...any) pgx.Row
-}, cid int64) ([]int64, error) {
-	var raw string
-	err := db.QueryRow(ctx, `SELECT value FROM cpbot.settings WHERE (cluster_id,key)=($1,'cluster_member_sources')`, cid).Scan(&raw)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return []int64{}, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	ids := []int64{}
-	err = json.Unmarshal([]byte(raw), &ids)
-	return ids, err
-}
-
 func (b *Bot) memberSources(ctx context.Context, uid int64, state panel, page int) error {
-	selected, err := getSources(ctx, b.db, state.cluster)
+	policy, err := loadMembership(ctx, b.db, state.cluster)
 	if err != nil {
 		return err
 	}
 	page = max(page, 0)
-	rows, err := b.db.Query(ctx, memberSourcesSQL+` LIMIT 9 OFFSET $2`, state.cluster, page*8)
+	rows, err := b.db.Query(ctx, `SELECT chat,title,bool_or(chat=ANY($3::bigint[])) OVER () IS TRUE AS selected
+		FROM (`+memberSourcesSQL+`) s ORDER BY chat LIMIT 9 OFFSET $2`, state.cluster, page*8, policy.selected)
 	if err != nil {
 		return err
 	}
 	type source struct {
-		Chat  int64
-		Title string
+		Chat     int64
+		Title    string
+		Selected bool
 	}
 	list, err := pgx.CollectRows(rows, pgx.RowToStructByPos[source])
 	if err != nil {
 		return err
 	}
+	text := "成员资格来源\n当前模式：已启用成员核验\n加入任一启用来源即可使用本集群。"
 	var buttons [][]choice
+	if policy.public {
+		text = "成员资格来源\n当前模式：公开访问，尚未核验成员。\n勾选来源即启用核验，之后取消全部勾选也不会恢复公开。"
+		if policy.target != nil {
+			buttons = append(buttons, []choice{{"按判定目标核验成员", fmt.Sprintf("admin.verifytarget:%d", *policy.target)}})
+		}
+	} else if policy.target == nil && (len(list) == 0 || !list[0].Selected) {
+		text += "\n⚠️ 当前没有有效来源，普通成员无法使用本集群。请勾选来源或设置判定目标。"
+	}
+	if !policy.authorized {
+		text += "\n集群尚未激活。"
+	} else if !policy.ready {
+		text += "\n暂无可用的业务绑定。"
+	}
 	for _, item := range list[:min(len(list), 8)] {
+		if policy.target != nil && item.Chat == *policy.target {
+			label := "🔒 判定群（自动计入） · "
+			if policy.public {
+				label = "判定群（启用核验后计入） · "
+			}
+			buttons = append(buttons, []choice{{label + item.Title, "admin.target"}})
+			continue
+		}
 		mark := "◻️ "
-		if slices.Contains(selected, item.Chat) {
+		if slices.Contains(policy.selected, item.Chat) {
 			mark = "✅ "
 		}
 		buttons = append(buttons, []choice{{mark + item.Title, fmt.Sprintf("admin.toggle:%d", item.Chat)}})
 	}
 	buttons = append(buttons, navigation(page, len(list) > 8, "admin.sources:")...)
 	buttons = append(buttons, []choice{{"返回", "admin"}})
-	return b.show(ctx, uid, state, "成员资格来源\n加入任一启用来源的成员可以使用本集群。判定群始终计入来源。", buttons)
+	return b.show(ctx, uid, state, text, buttons)
 }
 
 func (b *Bot) toggleSource(ctx context.Context, uid, cid, chat int64) error {
@@ -480,10 +506,14 @@ func (b *Bot) toggleSource(ctx context.Context, uid, cid, chat int64) error {
 		if !exists {
 			return pgstore.UserError("该群或频道暂不可用，请检查绑定状态。")
 		}
-		ids, err := getSources(ctx, tx, cid)
+		policy, err := loadMembership(ctx, tx, cid)
 		if err != nil {
 			return err
 		}
+		if policy.target != nil && chat == *policy.target {
+			return pgstore.UserError("判定群由系统自动计入，请重新打开成员资格来源。")
+		}
+		ids := policy.selected
 		idx := slices.Index(ids, chat)
 		if idx < 0 {
 			ids = append(ids, chat)

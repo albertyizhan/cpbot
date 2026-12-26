@@ -73,6 +73,17 @@ func (b *Bot) superAction(ctx context.Context, uid int64, state panel, kind, arg
 		rows = append(rows, []choice{{"＋ 新建集群", "super.new"}, {"返回主菜单", "home"}})
 		return b.show(ctx, uid, state, "👑 选择集群", rows)
 	case "super.new":
+		var changesAccess bool
+		if err := b.db.QueryRow(ctx, `SELECT count(*)=1 AND NOT EXISTS(
+			SELECT 1 FROM cpbot.settings WHERE key='cluster_member_sources') FROM cpbot.clusters`).Scan(&changesAccess); err != nil {
+			return err
+		}
+		if changesAccess {
+			return b.show(ctx, uid, state, "新建第二个集群会立即结束原集群的公开访问，即使新集群尚未激活。请先确认原集群已设置判定群或其他成员资格来源，否则普通成员将无法使用。",
+				[][]choice{{{"确认新建集群", "super.newyes"}}, {{"返回", "super.pick:0"}}})
+		}
+		fallthrough
+	case "super.newyes":
 		err := pgx.BeginFunc(ctx, b.db, func(tx pgx.Tx) error {
 			if err := tx.QueryRow(ctx, `INSERT INTO cpbot.clusters(name) VALUES('') RETURNING id`).Scan(&state.cluster); err != nil {
 				return err

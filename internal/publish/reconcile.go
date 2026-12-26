@@ -24,26 +24,50 @@ func Enqueue(ctx context.Context, db executor, cid int64, kind string, binding, 
 
 func (w *Worker) handleMissing(ctx context.Context, j job) error {
 	return pgx.BeginFunc(ctx, w.db, func(tx pgx.Tx) error {
-		if j.mode == "thread" {
-			if err := rebuild(ctx, tx, j.cid, j.binding, j.teacher); err != nil {
+		// A button-only edit may hide a dead link but never initiates a rebuild.
+		if j.mode == "thread" && !j.retainedReview() && j.kind != "commentbuttons" {
+			missingPost := j.kind == "post" || j.kind == "checkpost" || j.kind == "summary"
+			if err := rebuild(ctx, tx, j.cid, j.binding, j.teacher, missingPost); err != nil {
 				return err
 			}
 			_, err := tx.Exec(ctx, `UPDATE cpbot.jobs SET state='superseded' WHERE (cluster_id,id)=($1,$2)`, j.cid, j.id)
 			return err
 		}
+		// Do not delete a review location: that would turn a lost old copy
+		// into a never-published review at the next inspection.
+		query := `UPDATE cpbot.publications SET missing=true WHERE (cluster_id,binding,review,generation)=($1,$2,$3,$4)`
 		if j.kind == "proof" {
-			_, err := tx.Exec(ctx, `DELETE FROM cpbot.proof_publications WHERE (cluster_id,binding,review,generation)=($1,$2,$3,1)`, j.cid, j.binding, j.review)
-			if err != nil {
-				return err
-			}
+			query = `DELETE FROM cpbot.proof_publications WHERE (cluster_id,binding,review,generation)=($1,$2,$3,$4)`
 		}
-		_, err := tx.Exec(ctx, `UPDATE cpbot.jobs SET state='blocked',error='原消息已丢失' WHERE (cluster_id,id)=($1,$2)`, j.cid, j.id)
+		if _, err := tx.Exec(ctx, query, j.cid, j.binding, j.review, j.replica()); err != nil {
+			return err
+		}
+		state, reason := "blocked", "原消息已丢失"
+		if j.kind == "commentbuttons" {
+			state = "done"
+		} else if j.retainedReview() {
+			reason = "旧讨论串中的消息已不存在，未向新专帖补发"
+		}
+		_, err := tx.Exec(ctx, `UPDATE cpbot.jobs SET state=$3,error=$4 WHERE (cluster_id,id)=($1,$2)`, j.cid, j.id, state, reason)
 		return err
 	})
 }
 
-func rebuild(ctx context.Context, tx pgx.Tx, cid, bid, tid int64) error {
-	_, err := tx.Exec(ctx, `UPDATE cpbot.posts SET message=NULL,root=NULL,generation=generation+1
+func rebuild(ctx context.Context, tx pgx.Tx, cid, bid, tid int64, missingPost bool) error {
+	// A missing reply or a broken order does not imply that the old text
+	// post disappeared. Keep its ID in the durable cleanup queue. Album
+	// covers are already tracked and removed by gallery.
+	if !missingPost {
+		_, err := tx.Exec(ctx, `INSERT INTO cpbot.jobs(cluster_id,kind,binding,teacher,generation,target_message)
+			SELECT cluster_id,'redactpost',binding,teacher,generation,message FROM cpbot.posts
+			WHERE (cluster_id,binding,teacher)=($1,$2,$3) AND message IS NOT NULL
+			AND message IS DISTINCT FROM (profile_album->'messages'->>0)::bigint
+			ON CONFLICT DO NOTHING`, cid, bid, tid)
+		if err != nil {
+			return err
+		}
+	}
+	_, err := tx.Exec(ctx, `UPDATE cpbot.posts SET message=NULL,root=NULL,history_from=NULL,generation=generation+1
 		WHERE (cluster_id,binding,teacher)=($1,$2,$3)`, cid, bid, tid)
 	if err != nil {
 		return err
@@ -57,7 +81,14 @@ func rebuild(ctx context.Context, tx pgx.Tx, cid, bid, tid int64) error {
 	return EnsurePost(ctx, tx, cid, bid, tid)
 }
 
-// EnsurePost seeds one teacher replica, then plans publications for all of its accepted reviews.
+// A format change advances the post generation, but leaves published reviews
+// in their original discussions. Only a rebuild resets this window. Aliases:
+// p = post, r = review. A NULL history_from means the current generation only.
+const reviewLocation = `(SELECT max(pub.generation) FROM cpbot.publications pub
+	WHERE (pub.cluster_id,pub.binding,pub.review)=(p.cluster_id,p.binding,r.id)
+	AND pub.generation BETWEEN coalesce(p.history_from,p.generation) AND p.generation)`
+
+// EnsurePost seeds one teacher replica and plans the reviews still needed there.
 func EnsurePost(ctx context.Context, tx pgx.Tx, cid, bid, tid int64) error {
 	_, err := tx.Exec(ctx, `INSERT INTO cpbot.posts(cluster_id,binding,teacher) VALUES($1,$2,$3)
 		ON CONFLICT (cluster_id,binding,teacher) DO NOTHING`, cid, bid, tid)
@@ -68,9 +99,13 @@ func EnsurePost(ctx context.Context, tx pgx.Tx, cid, bid, tid int64) error {
 		SELECT cluster_id,'post',binding,teacher,0,generation FROM cpbot.posts
 		WHERE (cluster_id,binding,teacher)=($1,$2,$3) AND message IS NULL
 		UNION ALL
-	SELECT p.cluster_id,'comment',p.binding,p.teacher,r.id,p.generation FROM cpbot.posts p
+		SELECT p.cluster_id,'comment',p.binding,p.teacher,r.id,p.generation FROM cpbot.posts p
 		JOIN cpbot.reviews r ON (r.cluster_id,r.teacher)=(p.cluster_id,p.teacher) AND r.status='accepted'
 		WHERE (p.cluster_id,p.binding,p.teacher)=($1,$2,$3)
+		AND (p.history_from IS NULL OR (`+reviewLocation+` IS NULL AND NOT EXISTS (
+			SELECT 1 FROM cpbot.jobs j WHERE (j.cluster_id,j.binding,j.teacher,j.review)=(p.cluster_id,p.binding,p.teacher,r.id)
+			AND j.kind='comment' AND j.generation BETWEEN p.history_from AND p.generation
+			AND j.state NOT IN ('done','superseded'))))
 		ON CONFLICT (cluster_id,kind,binding,teacher,review,generation) DO NOTHING`, cid, bid, tid)
 	return err
 }
@@ -148,7 +183,7 @@ func scheduleCluster(ctx context.Context, tx pgx.Tx, cid, revision int64, day st
 			return err
 		}
 		if misplaced {
-			if err := rebuild(ctx, tx, cid, r.Binding, r.Teacher); err != nil {
+			if err := rebuild(ctx, tx, cid, r.Binding, r.Teacher, false); err != nil {
 				return err
 			}
 		}
@@ -156,12 +191,14 @@ func scheduleCluster(ctx context.Context, tx pgx.Tx, cid, revision int64, day st
 			return err
 		}
 		_, err = tx.Exec(ctx, `INSERT INTO cpbot.jobs(cluster_id,kind,binding,teacher,review,generation)
-			SELECT $1,k.kind,$2,$3,r.id,$4 FROM cpbot.reviews r CROSS JOIN (VALUES ('check'),('proof')) AS k(kind)
+			SELECT $1,k.kind,$2,$3,r.id,$4 FROM cpbot.reviews r JOIN cpbot.posts p
+			ON (p.cluster_id,p.binding,p.teacher)=(r.cluster_id,$2,r.teacher)
+			CROSS JOIN (VALUES ('check'),('proof')) AS k(kind)
 			WHERE (r.cluster_id,r.teacher)=($1,$3) AND r.status='accepted'
+			AND (p.history_from IS NULL OR coalesce(`+reviewLocation+`,p.generation)=p.generation)
 			AND (k.kind='check' OR EXISTS (
-				SELECT 1 FROM cpbot.posts p JOIN cpbot.proof_publications proof
-				ON (proof.cluster_id,proof.binding,proof.generation)=(p.cluster_id,p.binding,p.generation)
-				WHERE (p.cluster_id,p.binding,p.teacher,proof.review)=($1,$2,$3,r.id)))
+				SELECT 1 FROM cpbot.proof_publications proof
+				WHERE (proof.cluster_id,proof.binding,proof.generation,proof.review)=(p.cluster_id,p.binding,p.generation,r.id)))
 			ON CONFLICT (cluster_id,kind,binding,teacher,review,generation) DO NOTHING`, cid, r.Binding, r.Teacher, revision)
 		if err != nil {
 			return err
@@ -196,16 +233,22 @@ func scheduleCluster(ctx context.Context, tx pgx.Tx, cid, revision int64, day st
 // RetryUncertain requeues only after the caller has verified the remote send failed.
 func (w *Worker) RetryUncertain(ctx context.Context, cid, id, actor int64) error {
 	return pgx.BeginFunc(ctx, w.db, func(tx pgx.Tx) error {
-		tag, err := tx.Exec(ctx, `UPDATE cpbot.jobs SET state='pending',due=0,error=''
-			WHERE (cluster_id,id)=($1,$2) AND state='uncertain'`, cid, id)
+		var state string
+		err := tx.QueryRow(ctx, `UPDATE cpbot.jobs j SET due=0,error='',
+			state=CASE WHEN `+obsoleteReviewJob+` THEN 'superseded' ELSE 'pending' END
+			WHERE (cluster_id,id)=($1,$2) AND state='uncertain' RETURNING state`, cid, id).Scan(&state)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return jobError("任务不在待核对状态")
+		}
 		if err != nil {
 			return err
 		}
-		if tag.RowsAffected() != 1 {
-			return jobError("任务不在待核对状态")
+		action := "确认未发送，重试任务"
+		if state == "superseded" {
+			action = "确认未发送，结束已失效任务"
 		}
 		_, err = tx.Exec(ctx, `INSERT INTO cpbot.audit(cluster_id,actor,action,detail,created)
-			VALUES($1,$2,'确认未发送，重试任务',$3,extract(epoch from now()))`, cid, actor, strconv.FormatInt(id, 10))
+			VALUES($1,$2,$3,$4,extract(epoch from now()))`, cid, actor, action, strconv.FormatInt(id, 10))
 		return err
 	})
 }
@@ -263,7 +306,7 @@ func (w *Worker) ConfirmUncertain(ctx context.Context, cid, id, actor, message i
 		case "comment", "check", "feed":
 			_, err = tx.Exec(ctx, `INSERT INTO cpbot.publications (cluster_id,binding,review,generation,message,chat_id,photo)
 				VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT (cluster_id,binding,review,generation) DO UPDATE
-				SET message=excluded.message,chat_id=excluded.chat_id,photo=publications.photo OR excluded.photo`, cid, j.binding, j.review, generation, message, j.destination(), attemptPhoto)
+				SET message=excluded.message,chat_id=excluded.chat_id,photo=publications.photo OR excluded.photo,missing=false`, cid, j.binding, j.review, generation, message, j.destination(), attemptPhoto)
 		}
 		if err != nil {
 			return err

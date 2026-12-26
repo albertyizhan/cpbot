@@ -237,6 +237,11 @@ def backup_postgres(env, db):
                             for image in proofs.glob('*.jpg'):
                                 if image.is_file() and not image.is_symlink():
                                     archive.add(image, arcname=prefix + image.name, recursive=False)
+                            # A stopped bot can be between a proof move and the
+                            # database commit. Startup reconciles these with the dump.
+                            for image in (proofs / '.purge').glob('*.jpg'):
+                                if image.is_file() and not image.is_symlink():
+                                    archive.add(image, arcname=prefix + '.purge/' + image.name, recursive=False)
                     manifest = json.dumps({'format': 'cpbot-postgres', 'schema': 1,
                                            'database_path': str(db), 'created': time.time()}, ensure_ascii=False).encode()
                     info = tarfile.TarInfo('manifest.json')

@@ -10,20 +10,20 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-type membershipDB interface {
+type queryDB interface {
 	Query(context.Context, string, ...any) (pgx.Rows, error)
 	QueryRow(context.Context, string, ...any) pgx.Row
 }
 
 // LookupAccess uses the bot's cluster policy for both user interfaces.
 type LookupAccess struct {
-	db     membershipDB
+	db     queryDB
 	api    *telegram.Client
 	botID  int64
 	admins map[int64]bool
 }
 
-func NewLookupAccess(db membershipDB, api *telegram.Client, botID int64, admins map[int64]bool) LookupAccess {
+func NewLookupAccess(db queryDB, api *telegram.Client, botID int64, admins map[int64]bool) LookupAccess {
 	return LookupAccess{db: db, api: api, botID: botID, admins: admins}
 }
 
@@ -137,41 +137,56 @@ func (b *Bot) requireMember(ctx context.Context, cid, uid int64) error {
 	return b.lookupAccess().requireMember(ctx, cid, uid)
 }
 
-func (b LookupAccess) requireMember(ctx context.Context, cid, uid int64) error {
-	var authorized, ready bool
+type membershipPolicy struct {
+	authorized, ready, public bool
+	target                    *int64
+	selected                  []int64
+}
+
+// An absent setting preserves single-cluster public access. An explicitly
+// empty selection still enforces verification, including the automatic target.
+func loadMembership(ctx context.Context, db queryDB, cid int64) (membershipPolicy, error) {
+	var policy membershipPolicy
 	var total int
 	var setting *string
-	var target *int64
-	err := b.db.QueryRow(ctx, `SELECT
+	err := db.QueryRow(ctx, `SELECT
 		EXISTS(SELECT 1 FROM cpbot.cluster_authorizations WHERE cluster_id=$1),
 		EXISTS(SELECT 1 FROM cpbot.bindings WHERE cluster_id=$1 AND active=1),
 		(SELECT count(*) FROM cpbot.clusters),
 		(SELECT value FROM cpbot.settings WHERE (cluster_id,key)=($1,'cluster_member_sources')),
-		(SELECT chat_id FROM cpbot.membership_targets WHERE cluster_id=$1)`, cid).Scan(&authorized, &ready, &total, &setting, &target)
+		(SELECT chat_id FROM cpbot.membership_targets WHERE cluster_id=$1)`, cid).
+		Scan(&policy.authorized, &policy.ready, &total, &setting, &policy.target)
+	if err != nil {
+		return policy, err
+	}
+	policy.public = total == 1 && setting == nil
+	if setting != nil {
+		err = json.Unmarshal([]byte(*setting), &policy.selected)
+	}
+	return policy, err
+}
+
+func (b LookupAccess) requireMember(ctx context.Context, cid, uid int64) error {
+	policy, err := loadMembership(ctx, b.db, cid)
 	if err != nil {
 		return err
 	}
-	if !authorized {
+	if !policy.authorized {
 		return pgstore.UserError("该集群尚未激活，请联系管理员。")
 	}
-	if !ready {
+	if !policy.ready {
 		return pgstore.UserError("该集群暂无可用的业务绑定。")
 	}
-	if total == 1 && setting == nil {
+	if policy.public {
 		return nil
 	}
 	admin, err := b.isAdmin(ctx, cid, uid)
 	if err != nil || admin {
 		return err
 	}
-	var chats []int64
-	if setting != nil {
-		if err := json.Unmarshal([]byte(*setting), &chats); err != nil {
-			return err
-		}
-	}
-	if target != nil {
-		chats = append(chats, *target)
+	chats := policy.selected
+	if policy.target != nil {
+		chats = append(chats, *policy.target)
 	}
 	seen := map[int64]bool{}
 	unknown := false
@@ -181,9 +196,7 @@ func (b LookupAccess) requireMember(ctx context.Context, cid, uid int64) error {
 		}
 		seen[chat] = true
 		var active bool
-		err := b.db.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM cpbot.cluster_management_groups WHERE (cluster_id,chat_id)=($1,$2)
-			UNION ALL SELECT 1 FROM cpbot.membership_targets WHERE (cluster_id,chat_id)=($1,$2)
-			UNION ALL SELECT 1 FROM cpbot.bindings WHERE cluster_id=$1 AND active=1 AND (chat_id=$2 OR discussion=$2))`, cid, chat).Scan(&active)
+		err := b.db.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM (`+memberSourcesSQL+`) s WHERE chat=$2)`, cid, chat).Scan(&active)
 		if err != nil {
 			return err
 		}

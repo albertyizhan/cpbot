@@ -59,6 +59,9 @@ func Run(ctx context.Context, db *pgx.Conn, api *telegram.Client, source string,
 	if err := pgstore.Upgrade(ctx, db); err != nil {
 		return fmt.Errorf("升级车评发布记录：%w", err)
 	}
+	if err := recoverProofPurges(ctx, db, path); err != nil {
+		return fmt.Errorf("恢复回收站证明图：%w", err)
+	}
 	var me telegram.User
 	if err := api.Call(ctx, "getMe", telegram.Params{}, &me); err != nil {
 		return fmt.Errorf("无法确认 Telegram 机器人身份：%w", err)

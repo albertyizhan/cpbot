@@ -17,7 +17,7 @@ import zipfile
 import time
 
 
-def exercise_runtime(base, source, sql, dsn, image):
+def exercise_runtime(base, source, sql, dsn, image, membership_dsn):
     incoming = deque()
     events = []
     files = {}
@@ -412,6 +412,27 @@ def exercise_runtime(base, source, sql, dsn, image):
                                for button in row if button['text'].startswith('新增乙 · #'))
             start, _ = click(roster, new_teacher)
             detail = panel_for(start, '车评用户名：暂无')
+            # Two real admin sessions start from the same published photo.
+            sql('runtime', "UPDATE cpbot.teachers SET profile_photos='{old-photo}',price=repeat('长',915) WHERE name='新增乙'")
+            panel_for(click(detail, '修改名称')[0], '发送新的老师名称')
+            panel_for(private('新增甲'), '此老师名称已经存在')
+            panel_for(private('名' * 80), '图文专帖超过')
+            assert sql('runtime', "SELECT count(*) FROM cpbot.teachers WHERE name='新增乙'") == '1'
+            detail = panel_for(private('新增乙'), '老师资料已保存')
+            other = panel_for(private('/admin', user=711), '管理后台', user=711)
+            other = panel_for(click(other, '👩‍🏫 老师列表', 711)[0], '老师列表', 711)
+            other = panel_for(click(other, new_teacher, 711)[0], '车评用户名：暂无', 711)
+            stale = panel_for(click(other, '修改资料', 711)[0], '各项均可选填', 711)
+            panel_for(click(stale, '✅ 价格', 711)[0], '请发送「价格」', 711)
+            stale = panel_for(private('其他管理员的价格', 711), '各项均可选填', 711)
+            form = panel_for(click(detail, '修改资料')[0], '各项均可选填')
+            photos = panel_for(click(form, '✅ 图片资料（1 张）')[0], '图片资料 · 1 张')
+            form = panel_for(click(photos, '清空图片')[0], '各项均可选填')
+            price_prompt = panel_for(click(form, '✅ 价格')[0], '请发送「价格」')
+            form = panel_for(click(price_prompt, '清空此项')[0], '各项均可选填')
+            detail = panel_for(click(form, '完成输入')[0], '老师资料已保存')
+            panel_for(click(stale, '完成输入', 711)[0], '本次未保存', 711)
+            assert sql('runtime', "SELECT profile_photos IS NULL AND price='' FROM cpbot.teachers WHERE name='新增乙'") == 't'
             start, _ = click(detail, '修改资料')
             form = panel_for(start, '👱‍♀️艺名：新增乙')
             assert not any(label.startswith('✅') for label in labels(form))
@@ -531,8 +552,10 @@ def exercise_runtime(base, source, sql, dsn, image):
                 assert '管理员更正后的过程' in corrected['params']['caption']
             start, _ = click(detail, '撤下车评')
             confirm = panel_for(start, '撤下后车评不再计分')
+            sql('runtime', "UPDATE cpbot.jobs SET state='blocked',error='证明图不可用' WHERE (cluster_id,kind,review)=(1,'comment',2)")
             start, _ = click(confirm, '确认撤下')
             detail = panel_for(start, '车评已撤下')
+            assert sql('runtime', "SELECT state FROM cpbot.jobs WHERE (cluster_id,kind,review)=(1,'comment',2)") == 'superseded'
             for delivery in (public, feed):
                 target = delivery['params']['chat_id'], delivery['result']['message_id']
                 removed = wait_for(lambda e: e['method'] == 'editMessageMedia' and
@@ -589,18 +612,21 @@ def exercise_runtime(base, source, sql, dsn, image):
             jobs = panel_for(start, '发布任务')
             start, _ = click(jobs, '返回')
             admin = panel_for(start, '管理后台')
+            sql('runtime', 'UPDATE cpbot.publications SET missing=true WHERE (cluster_id,binding,review)=(1,1,2)')
             start, _ = click(admin, '💾 导出数据备份')
             admin = panel_for(start, '备份文件已发送')
             docs = [bytes.fromhex(e['params']['document']) for e in events[start:] if e['method'] == 'sendDocument']
             assert len(docs) == 2
             exported = json.loads(docs[0])
             assert sum(row.get('photo', False) for row in exported['tables']['publications']) == 2
+            assert [row['review'] for row in exported['tables']['publications'] if row.get('missing')] == [2]
             assert exported['admin_policy'] == expected_policy
             assert exported['teacher_trash_days'] == 73
             exported_teacher = next(row for row in exported['tables']['teachers'] if row['name'] == '新增乙')
             assert exported_teacher['publish_profile_photos'] is True
             assert exported_teacher['profile_photos'] == album
             exported_post = next(row for row in exported['tables']['posts'] if row['teacher'] == tid_b and row['profile_album'])
+            assert exported_post['history_from'] == 1
             assert exported_post['profile_album'] == {'photos': album, 'messages': [msg['message_id'] for msg in album_post['result']]}
             assert [exported_teacher[key] for key in ('region', 'contact', 'bidirectional', 'price')] == [
                 '九龙', '@new_teacher_b', '未提供', '2500']
@@ -666,6 +692,8 @@ def exercise_runtime(base, source, sql, dsn, image):
             assert sql('runtime', 'SELECT count(*) FROM cpbot.bindings WHERE cluster_id=1 AND active=1') == '0'
             assert sql('runtime', 'SELECT count(*) FROM cpbot.bindings WHERE cluster_id=2 AND active=1') == '1'
             assert sql('runtime', 'SELECT count(*) FROM cpbot.publications WHERE cluster_id=1 AND photo') == '2'
+            assert sql('runtime', 'SELECT review FROM cpbot.publications WHERE cluster_id=1 AND missing') == '2'
+            assert sql('runtime', f'SELECT history_from FROM cpbot.posts WHERE cluster_id=1 AND teacher={tid_b}') == '1'
             assert sql('runtime', "SELECT count(*) FROM cpbot.jobs WHERE cluster_id=1 AND kind='withdraw' AND state='pending'") == '2'
             recovery_files = list((Path(source).parent/'recovery').glob('before-import-*.json'))
             assert len(recovery_files) == 1 and recovery_files[0].stat().st_size > 15 << 20
@@ -687,6 +715,9 @@ def exercise_runtime(base, source, sql, dsn, image):
                     row.pop(field, None)
             for row in legacy['tables']['posts']:
                 row.pop('profile_album', None)
+                row.pop('history_from', None)
+            for row in legacy['tables']['publications']:
+                row.pop('missing', None)
             for row in legacy['tables']['jobs']:
                 row.pop('target_message', None)
             files['legacy.json'] = json.dumps(legacy).encode()
@@ -715,6 +746,18 @@ def exercise_runtime(base, source, sql, dsn, image):
             sql('runtime', "INSERT INTO cpbot.jobs(cluster_id,kind,binding,teacher,review,generation,state,attempt_generation,attempt_photo) "
                 f"VALUES(1,'feed',{feed_id},{teacher_id},{late_review},1,'uncertain',1,true)")
             late_job = int(sql('runtime', f"SELECT id FROM cpbot.jobs WHERE (cluster_id,teacher,kind)=(1,{teacher_id},'feed')"))
+            # This retired text post had already been marked obsolete on rebuild.
+            sql('runtime', "INSERT INTO cpbot.jobs(cluster_id,kind,binding,teacher,generation,target_message,state) "
+                f"VALUES(1,'redactpost',1,{teacher_id},1,7988,'done')")
+            proof_dir = Path(source).parent / 'proofs'
+            purge_dir = proof_dir / '.purge'
+            purge_dir.mkdir(exist_ok=True)
+            purge_files = [letter * 32 + '.jpg' for letter in ('b', 'c')]
+            for name in purge_files:
+                (proof_dir / name).write_bytes(image)
+                sql('runtime', "INSERT INTO cpbot.reviews(cluster_id,author,identity,teacher,data,anonymous,status,created,submission) "
+                    f"SELECT 1,author,identity,teacher,data || jsonb_build_object('出击证明','{name}'),anonymous,'accepted',created,'purge-{name}' "
+                    f"FROM cpbot.reviews WHERE (cluster_id,id)=(1,{late_review})")
             start, _ = click(admin, '👩‍🏫 老师列表')
             roster = panel_for(start, '老师列表')
             start, _ = click(roster, new_teacher)
@@ -746,6 +789,7 @@ def exercise_runtime(base, source, sql, dsn, image):
             assert f'绑定 #{feed_id} · 车评直发' in job_text and '本次请求目标：-1004001' in job_text
             assert f'老师：新增乙 · #{teacher_id}' in job_text and f'车评：#{late_review} · trashed' in job_text
             assert '发送代：1' in job_text and '发送格式：图片和说明' in job_text and '第 1 代正文：未登记' in job_text
+            assert any(btn['text'] == '确认未发送，结束任务' for row in job['params']['reply_markup']['inline_keyboard'] for btn in row)
             start, _ = click(job, '已发送，登记消息 ID')
             panel_for(start, '数字 message_id')
             jobs = panel_for(private('7999'), '发布任务')
@@ -763,11 +807,30 @@ def exercise_runtime(base, source, sql, dsn, image):
             sql('runtime', "UPDATE cpbot.bindings SET active=1 WHERE cluster_id=1; "
                 "UPDATE cpbot.settings SET value='0' WHERE (cluster_id,key)=(1,'publishing_paused')")
             wait_for(lambda e: e['method'] == 'deleteMessage' and e['params']['message_id'] == 7999, start)
+            wait_for(lambda e: e['method'] == 'editMessageText' and e['params']['message_id'] == 7988 and
+                     '此老师已删除' in e['params']['text'], start)
             # Wait for the loop to commit delivery before confirming purge.
             wait_for(lambda e: e['method'] == 'getUpdates' and e['params']['offset'] == update_id, len(events)-1)
+            # A collision on the second move must restore the first image as
+            # well as the SQL records. Verify the ZIP, not just the filenames.
+            blocked_move = purge_dir / purge_files[1]
+            blocked_move.mkdir()
+            panel_for(click(purge, '确认')[0], '证明图删除失败')
+            assert all((proof_dir / name).read_bytes() == image for name in purge_files)
+            assert not (purge_dir / purge_files[0]).exists()
+            assert sql('runtime', f"SELECT count(*) FROM cpbot.reviews WHERE teacher={teacher_id} AND status='trashed'") == '3'
+            admin711 = panel_for(private('/admin', user=711), '管理后台', 711)
+            export_start = click(admin711, '💾 导出数据备份', 711)[0]
+            panel_for(export_start, '备份文件已发送', 711)
+            documents = [bytes.fromhex(e['params']['document']) for e in events[export_start:] if e['method'] == 'sendDocument']
+            (base / 'purge-rollback.zip').write_bytes(documents[1])
+            with zipfile.ZipFile(base / 'purge-rollback.zip') as backup:
+                assert all(backup.read(name) == image for name in purge_files)
+            blocked_move.rename(base / 'purge-conflict')
             start, _ = click(purge, '确认')
             panel_for(start, '老师回收站')
             assert sql('runtime', f'SELECT count(*) FROM cpbot.teachers WHERE (cluster_id,id)=(1,{teacher_id})') == '0'
+            assert all(not (root / name).exists() for root in (proof_dir, purge_dir) for name in purge_files)
 
             landing = panel_for(private('/start'), '车评主菜单')
             start, _ = click(landing, '👑 Superadmin 后台')
@@ -799,13 +862,56 @@ def exercise_runtime(base, source, sql, dsn, image):
             assert int(sql('runtime', "SELECT value FROM cpbot.settings WHERE (cluster_id,key)=(1,'offset')")) == early_id
             process.send_signal(signal.SIGTERM)
             assert process.wait(timeout=8) == 0
+            # Restart with interrupted moves on both sides of the commit.
+            referenced = sql('runtime', "SELECT data->>'出击证明' FROM cpbot.reviews WHERE (cluster_id,id)=(1,1)")
+            (proof_dir / referenced).rename(purge_dir / referenced)
+            (purge_dir / purge_files[0]).write_bytes(image)
             restarted = len(events)
             process = subprocess.Popen(cmd, env=env, stdout=log, stderr=subprocess.STDOUT)
             panel_for(restarted, '车评主菜单', user=730)
             wait_for(lambda e: e['method'] == 'getUpdates' and e['params']['offset'] == update_id, restarted)
             assert not any(e['method'] == 'sendMessage' and e['params'].get('chat_id') == -1003001 for e in events[restarted:])
             assert sql('runtime', "SELECT value FROM cpbot.settings WHERE (cluster_id,key)=(1,'poll_completed')") == '[]'
+            assert (proof_dir / referenced).read_bytes() == image
+            assert not (purge_dir / purge_files[0]).exists()
+
+            # A separate one-cluster installation distinguishes an absent
+            # setting from [] without changing the multi-cluster fixture.
+            process.send_signal(signal.SIGTERM)
+            assert process.wait(timeout=8) == 0
+            sql('membership', "INSERT INTO cpbot.clusters(name) VALUES('公开集群'); INSERT INTO cpbot.cluster_authorizations VALUES(1); "
+                "INSERT INTO cpbot.chat_ownership VALUES(-1004001,1),(-1000101,1); "
+                "INSERT INTO cpbot.bindings(cluster_id,mode,chat_id,title) VALUES(1,'feed',-1004001,'直发'); "
+                "INSERT INTO cpbot.membership_targets VALUES(1,-1000101,'判定群'); "
+                "INSERT INTO cpbot.teachers(cluster_id,name) VALUES(1,'单集群老师'); "
+                f"INSERT INTO cpbot.settings VALUES(1,'offset','{update_id}')")
+            single_cmd = [str(base / 'cpbot'), 'run-lab', '--source', str(base / 'single.sqlite3'), '--api', cmd[-1]]
+            process = subprocess.Popen(single_cmd, env={**env, 'DATABASE_URL': membership_dsn}, stdout=log, stderr=subprocess.STDOUT)
+            panel_for(private('/start c1_review_1', 555), '单集群老师', 555)
+            home = panel_for(private('/start'), '车评主菜单')
+            super_panel = panel_for(click(home, '👑 Superadmin 后台')[0], 'Superadmin 后台')
+            warning = panel_for(click(super_panel, '＋ 新建集群')[0], '立即结束原集群的公开访问')
+            panel_for(click(warning, '返回')[0], 'Superadmin 后台')
+            assert sql('membership', 'SELECT count(*) FROM cpbot.clusters') == '1'
+            admin = panel_for(private('/admin'), '管理后台')
+            sources = panel_for(click(admin, '成员资格来源')[0], '当前模式：公开访问')
+            sources = panel_for(click(sources, '按判定目标核验成员')[0], '已启用成员核验')
+            assert '🔒 判定群（自动计入） · 判定群' in labels(sources)
+            assert sql('membership', "SELECT value FROM cpbot.settings WHERE key='cluster_member_sources'") == '[]'
+            panel_for(private('/start c1_review_1', 555), '请先加入', 555)
+            panel_for(private('/start c1_review_1', 2), '单集群老师', 2)
+            target = panel_for(click(sources, '🔒 判定群（自动计入） · 判定群')[0], '在群判定目标')
+            admin = panel_for(click(target, '取消判定目标')[0], '已取消在群判定目标')
+            sources = panel_for(click(admin, '成员资格来源')[0], '当前没有有效来源')
+            sources = panel_for(click(sources, '◻️ 直发')[0], '已启用成员核验')
+            assert '当前没有有效来源' not in sources['params']['text']
+            panel_for(click(sources, '✅ 直发')[0], '当前没有有效来源')
+            panel_for(private('/start c1_review_1', 2), '请先加入', 2)
             return ['running_go_bot_with_persisted_offset', 'member_denied_for_deep_link', 'legacy_review_link',
+                    'teacher_rename_duplicate_and_caption_rejected', 'stale_admin_cannot_restore_removed_photos',
+                    'withdrawal_supersedes_blocked_send', 'teacher_deletion_includes_retired_text_post',
+                    'second_proof_move_failure_restores_files_and_export', 'restart_reconciles_interrupted_proof_purges',
+                    'single_cluster_public_activation_fixed_target_and_empty_selection', 'second_cluster_access_warning',
                     'form_photo_and_score_validation', 'stale_submit_button', 'single_photo_caption_in_thread_and_feed',
                     'saved_username_with_empty_identity', 'observed_username_takes_precedence',
                     'overlong_caption_preserves_draft', 'optional_proof_removal_and_plain_publication',

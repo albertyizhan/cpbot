@@ -142,15 +142,19 @@ func SaveDraft(ctx context.Context, db *pgx.Conn, cid, uid int64, d Draft) (Draf
 
 var proofName = regexp.MustCompile(`^[a-f0-9]{32}\.jpg$`)
 
-func ProofPath(source string, cid int64, name string) (string, error) {
-	if !proofName.MatchString(name) {
-		return "", UserError("出击证明无效，请重新上传图片。")
-	}
+func ProofDir(source string, cid int64) string {
 	dir := filepath.Dir(source)
 	if cid != 1 {
 		dir = filepath.Join(source+".clusters", strconv.FormatInt(cid, 10))
 	}
-	return filepath.Join(dir, "proofs", name), nil
+	return filepath.Join(dir, "proofs")
+}
+
+func ProofPath(source string, cid int64, name string) (string, error) {
+	if !proofName.MatchString(name) {
+		return "", UserError("出击证明无效，请重新上传图片。")
+	}
+	return filepath.Join(ProofDir(source, cid), name), nil
 }
 
 func SaveProof(source string, cid int64, data []byte) (string, error) {

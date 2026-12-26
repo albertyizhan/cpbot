@@ -220,7 +220,7 @@ func (w *Worker) send(ctx context.Context, j job) (delivery, error) {
 	switch j.kind {
 	case "health":
 		return delivery{}, w.checkBinding(ctx, j)
-	case "post", "checkpost", "summary":
+	case "post", "checkpost", "summary", "caption":
 		return w.sendPost(ctx, j)
 	case "gallery":
 		return w.syncGallery(ctx, j)
@@ -280,6 +280,9 @@ func (w *Worker) sendPost(ctx context.Context, j job) (delivery, error) {
 		return delivery{}, err
 	}
 	if post.deleted {
+		if j.kind == "caption" {
+			return delivery{}, nil
+		}
 		return w.redactPost(ctx, j)
 	}
 	var album *ProfileAlbum
@@ -288,23 +291,44 @@ func (w *Worker) sendPost(ctx context.Context, j job) (delivery, error) {
 		return delivery{}, err
 	}
 	text := post.caption(w.reviewLink(j))
-	if len(post.photos) > 0 || album != nil {
-		if album != nil && j.post != nil && *j.post == album.Messages[0] && slices.Equal(album.Photos, post.photos) {
-			if err := ValidateProfileCaption(post.body); err != nil {
-				return delivery{}, err
-			}
-			for i := 0; i < len(album.Messages); i += galleryBatchSize(len(post.photos) - i) {
-				params := telegram.Params{"chat_id": j.channel, "message_id": album.Messages[i],
-					"caption": text, "parse_mode": "HTML", "reply_markup": emptyKeyboard()}
-				err := w.api.CallOnce(ctx, "editMessageCaption", params, nil)
-				var remote *telegram.Error
-				if err != nil && !(errors.As(err, &remote) && unchanged(remote.Description)) {
-					return delivery{}, err
-				}
-			}
+	if len(post.photos) > 0 || album != nil || j.kind == "caption" {
+		// Each upload records a complete batch. Its cover can be updated while
+		// later batches are pending, but never during removal or replacement.
+		if album == nil || len(album.Messages) == 0 || len(album.Messages) > len(post.photos) ||
+			j.post == nil || *j.post != album.Messages[0] || !slices.Equal(album.Photos, post.photos) {
 			return delivery{}, nil
 		}
-		return delivery{}, nil // The gallery job switches between text and album formats.
+		if err := ValidateProfileCaption(post.body); err != nil {
+			return delivery{}, err
+		}
+		var extra []int64
+		for i := 0; i < len(album.Messages); {
+			i += galleryBatchSize(len(post.photos) - i)
+			if i < len(album.Messages) {
+				extra = append(extra, album.Messages[i])
+			}
+		}
+		message := *j.post
+		if j.kind == "caption" {
+			if j.target == nil || !slices.Contains(extra, *j.target) {
+				return delivery{}, nil // An earlier album was replaced before this edit ran.
+			}
+			message = *j.target
+		} else if len(extra) > 0 {
+			// Queue the other covers before the first edit: they are independent
+			// even if this request times out or its caption is unchanged.
+			_, err := w.db.Exec(ctx, `INSERT INTO cpbot.jobs(cluster_id,kind,binding,teacher,generation,target_message)
+				SELECT $1,'caption',$2,$3,id,id FROM unnest($4::bigint[]) AS covers(id)
+				ON CONFLICT(cluster_id,kind,binding,teacher,review,generation) DO UPDATE
+				SET state='pending',due=0,error='' WHERE jobs.state IN ('done','superseded','blocked')`,
+				j.cid, j.binding, j.teacher, extra)
+			if err != nil {
+				return delivery{}, err
+			}
+		}
+		params := telegram.Params{"chat_id": j.channel, "message_id": message,
+			"caption": text, "parse_mode": "HTML", "reply_markup": emptyKeyboard()}
+		return delivery{}, w.api.CallOnce(ctx, "editMessageCaption", params, nil)
 	}
 	params := telegram.Params{"chat_id": j.channel, "text": text, "parse_mode": "HTML", "reply_markup": emptyKeyboard(),
 		"link_preview_options": telegram.Params{"is_disabled": true}}
@@ -338,6 +362,9 @@ func (w *Worker) publication(ctx context.Context, table string, j job, generatio
 }
 
 func (w *Worker) sendReview(ctx context.Context, j job) (delivery, error) {
+	if j.kind == "comment" && j.retainedReview() {
+		return delivery{}, nil
+	}
 	if j.kind == "commentbuttons" && ((j.mode != "thread" && j.mode != "feed") || j.replica() != j.revision) {
 		return delivery{}, nil
 	}
@@ -345,18 +372,13 @@ func (w *Worker) sendReview(ctx context.Context, j job) (delivery, error) {
 	if err != nil {
 		return delivery{}, err
 	}
-	message, chat, err := w.publication(ctx, "publications", j, j.replica())
-	if err != nil {
+	var message, chat int64
+	var photo, missing bool
+	err = w.db.QueryRow(ctx, `SELECT message,chat_id,photo,missing FROM cpbot.publications
+		WHERE (cluster_id,binding,review,generation)=($1,$2,$3,$4)`,
+		j.cid, j.binding, j.review, j.replica()).Scan(&message, &chat, &photo, &missing)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return delivery{}, err
-	}
-	var photo bool
-	if message != 0 {
-		err = w.db.QueryRow(ctx, `SELECT photo FROM cpbot.publications
-			WHERE (cluster_id,binding,review,generation)=($1,$2,$3,$4)`,
-			j.cid, j.binding, j.review, j.replica()).Scan(&photo)
-		if err != nil {
-			return delivery{}, err
-		}
 	}
 	if j.kind == "proof" {
 		if photo {
@@ -371,11 +393,15 @@ func (w *Worker) sendReview(ctx context.Context, j job) (delivery, error) {
 			return delivery{}, err
 		}
 	}
+	var edited delivery
+	if missing {
+		edited.location = "restored"
+	}
 	if j.kind == "commentbuttons" {
 		if r.status != "accepted" || message == 0 {
 			return delivery{}, nil
 		}
-		return delivery{}, w.api.CallOnce(ctx, "editMessageReplyMarkup", telegram.Params{"chat_id": chat, "message_id": message, "reply_markup": markup}, nil)
+		return edited, w.api.CallOnce(ctx, "editMessageReplyMarkup", telegram.Params{"chat_id": chat, "message_id": message, "reply_markup": markup}, nil)
 	}
 	text, size := "此评价已由管理员撤下。", 0
 	if r.status == "accepted" {
@@ -393,11 +419,11 @@ func (w *Worker) sendReview(ctx context.Context, j job) (delivery, error) {
 				return delivery{}, jobError(captionTooLongForPublish)
 			}
 			params := telegram.Params{"chat_id": chat, "message_id": message, "caption": text, "parse_mode": "HTML", "reply_markup": markup}
-			return delivery{}, w.api.CallOnce(ctx, "editMessageCaption", params, nil)
+			return edited, w.api.CallOnce(ctx, "editMessageCaption", params, nil)
 		}
-		return delivery{}, w.edit(ctx, chat, message, text, markup)
+		return edited, w.edit(ctx, chat, message, text, markup)
 	}
-	if r.status != "accepted" {
+	if r.status != "accepted" || j.retainedReview() {
 		return delivery{}, nil
 	}
 	params := telegram.Params{"chat_id": j.destination(), "parse_mode": "HTML", "reply_markup": markup}
@@ -535,7 +561,10 @@ func (w *Worker) redactPost(ctx context.Context, j job) (delivery, error) {
 		return delivery{}, nil
 	}
 	var album *ProfileAlbum
-	err := w.db.QueryRow(ctx, `SELECT profile_album FROM cpbot.posts WHERE (cluster_id,binding,teacher)=($1,$2,$3)`, j.cid, j.binding, j.teacher).Scan(&album)
+	var deleted bool
+	err := w.db.QueryRow(ctx, `SELECT p.profile_album,t.deleted_at IS NOT NULL FROM cpbot.posts p
+		JOIN cpbot.teachers t ON (t.cluster_id,t.id)=(p.cluster_id,p.teacher)
+		WHERE (p.cluster_id,p.binding,p.teacher)=($1,$2,$3)`, j.cid, j.binding, j.teacher).Scan(&album, &deleted)
 	if err != nil {
 		return delivery{}, err
 	}
@@ -543,7 +572,11 @@ func (w *Worker) redactPost(ctx context.Context, j job) (delivery, error) {
 		// The gallery cleanup job removes every album item, including the cover.
 		return delivery{}, nil
 	}
-	return delivery{}, w.edit(ctx, j.channel, *message, deletedTeacherPost, emptyKeyboard())
+	text := deletedTeacherPost
+	if !deleted {
+		text = "此专帖已失效，请查看该老师的最新专帖。"
+	}
+	return delivery{}, w.edit(ctx, j.channel, *message, text, emptyKeyboard())
 }
 
 func (w *Worker) neutralProof(ctx context.Context, chat, message int64, caption string) error {

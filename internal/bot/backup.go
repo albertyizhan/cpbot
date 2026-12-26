@@ -90,8 +90,10 @@ func (b *Bot) buildBackup(ctx context.Context, cid int64, includeAdmins, forTele
 						delete(row, "attempt_photo")
 					}
 				case "publications":
-					if string(row["photo"]) != "true" {
-						delete(row, "photo")
+					for _, key := range []string{"photo", "missing"} {
+						if string(row[key]) != "true" {
+							delete(row, key)
+						}
 					}
 				case "reviews", "drafts":
 					var field struct {
@@ -351,8 +353,12 @@ func prepareRecord(table string, row backupRecord, cid int64, definitions map[st
 		result[key] = raw
 	}
 	result["cluster_id"] = rawJSON(cid)
-	if table == "posts" && result["profile_album"] == nil {
-		result["profile_album"] = rawJSON(nil)
+	if table == "posts" {
+		for _, key := range []string{"profile_album", "history_from"} {
+			if result[key] == nil {
+				result[key] = rawJSON(nil)
+			}
+		}
 	}
 	if table == "teachers" {
 		if result["publish_profile_photos"] == nil {
@@ -379,8 +385,12 @@ func prepareRecord(table string, row backupRecord, cid int64, definitions map[st
 			result["error"] = rawJSON("恢复前的发送结果不明，请核对")
 		}
 	}
-	if table == "publications" && result["photo"] == nil {
-		result["photo"] = rawJSON(false)
+	if table == "publications" {
+		for _, key := range []string{"photo", "missing"} {
+			if result[key] == nil {
+				result[key] = rawJSON(false)
+			}
+		}
 	}
 	if len(result) != len(definitions) {
 		return bad()
@@ -728,7 +738,8 @@ func verifyBackupRelations(ctx context.Context, tx pgx.Tx, cid int64) error {
 		OR r.author<=0 OR r.anonymous NOT IN(0,1) OR r.manual NOT IN(0,1) OR (r.status IN ('pending','rejected'))<>(r.expires IS NOT NULL))
 		UNION ALL SELECT 1 FROM cpbot.posts p LEFT JOIN cpbot.teachers t ON (t.cluster_id,t.id)=(p.cluster_id,p.teacher)
 		JOIN cpbot.bindings b ON (b.cluster_id,b.id)=(p.cluster_id,p.binding) WHERE p.cluster_id=$1 AND
-		(t.id IS NULL OR b.mode<>'thread' OR p.generation<=0 OR p.message<=0 OR p.root<=0 OR p.root IS NOT NULL AND p.message IS NULL)
+		(t.id IS NULL OR b.mode<>'thread' OR p.generation<=0 OR p.history_from NOT BETWEEN 1 AND p.generation
+		OR p.message<=0 OR p.root<=0 OR p.root IS NOT NULL AND p.message IS NULL)
 		UNION ALL SELECT 1 FROM (
 			SELECT cluster_id,binding,generation,message,chat_id FROM cpbot.publications
 			UNION ALL SELECT cluster_id,binding,generation,message,chat_id FROM cpbot.proof_publications
@@ -737,8 +748,9 @@ func verifyBackupRelations(ctx context.Context, tx pgx.Tx, cid int64) error {
 		(b.id IS NULL OR b.mode NOT IN('feed','thread') OR p.generation<=0 OR p.message<=0 OR p.chat_id<>coalesce(b.discussion,b.chat_id))
 		UNION ALL SELECT 1 FROM cpbot.jobs j LEFT JOIN cpbot.bindings b ON (b.cluster_id,b.id)=(j.cluster_id,j.binding)
 		LEFT JOIN cpbot.teachers t ON (t.cluster_id,t.id)=(j.cluster_id,j.teacher) LEFT JOIN cpbot.reviews r ON (r.cluster_id,r.id)=(j.cluster_id,j.review)
-		WHERE j.cluster_id=$1 AND (b.id IS NULL OR j.generation<=0 OR j.kind NOT IN ('post','comment','feed','summary','checkpost','check','health','proof','redact','redactproof','redactpost','withdraw','withdrawproof','commentbuttons','gallery')
-		OR j.target_message IS NOT NULL AND (j.target_message<=0 OR j.kind<>'redactpost')
+		WHERE j.cluster_id=$1 AND (b.id IS NULL OR j.generation<=0 OR j.kind NOT IN ('post','comment','feed','summary','checkpost','check','health','proof','redact','redactproof','redactpost','withdraw','withdrawproof','commentbuttons','gallery','caption')
+		OR j.target_message IS NOT NULL AND (j.target_message<=0 OR j.kind NOT IN ('redactpost','caption'))
+		OR j.kind='caption' AND (j.target_message IS DISTINCT FROM j.generation OR b.mode<>'thread' OR j.review<>0)
 		OR j.kind<>'health' AND t.id IS NULL OR j.review<>0 AND (r.id IS NULL OR r.teacher<>j.teacher))
 		UNION ALL SELECT 1 FROM cpbot.drafts d WHERE d.cluster_id=$1 AND d.data?'老师' AND NOT EXISTS(SELECT 1 FROM cpbot.teachers t
 		WHERE t.cluster_id=$1 AND t.id::text=d.data->>'老师'))`, cid).Scan(&invalid)
@@ -767,11 +779,7 @@ func writePrivateFile(path string, data []byte) error {
 }
 
 func (b *Bot) writeRecovery(cid int64, text, images []byte) error {
-	path, err := pgstore.ProofPath(b.source, cid, "00000000000000000000000000000000.jpg")
-	if err != nil {
-		return err
-	}
-	folder := filepath.Join(filepath.Dir(filepath.Dir(path)), "recovery")
+	folder := filepath.Join(filepath.Dir(pgstore.ProofDir(b.source, cid)), "recovery")
 	name := filepath.Join(folder, fmt.Sprintf("before-import-%d", time.Now().UnixNano()))
 	if err := writePrivateFile(name+".zip", images); err != nil {
 		return pgstore.UserError("无法保存恢复前的图片备份。")

@@ -121,10 +121,13 @@ def exercise_server(base, source, executable, pg_bin, environment, command, sql,
         assert '请先停止 cpbot' in refused.stderr
         assert not (server_root / 'backups').exists()
 
+    staged = source.parent / 'proofs' / '.purge' / ('f' * 32 + '.jpg')
+    staged.write_bytes(JPEG)
     result = command([*maintenance, 'backup'], env_overrides=environment)
     archive_path = Path(result.stdout.strip().split('备份完成：', 1)[1])
     with tarfile.open(archive_path) as archive:
         assert archive.extractfile('proofs/' + PROOF).read() == JPEG
+        assert archive.extractfile('proofs/.purge/' + staged.name).read() == JPEG
         assert archive.extractfile('clusters/2/proofs/' + PROOF).read() == JPEG
         manifest = json.load(archive.extractfile('manifest.json'))
         assert manifest['format'] == 'cpbot-postgres'
@@ -232,7 +235,7 @@ maintenance.upgrade(sys.argv[2])
             assert not active.exists() and not (base/'mini.pid').exists()
             assert 'restart cpbot-mini-app.service' not in trace.read_text()[start_trace:]
         assert sql('runtime', 'SELECT count(*) FROM cpbot.reviews') == '4'
-        return ['postgres_backup_refuses_run_lock', 'postgres_server_backup_restore',
+        return ['postgres_backup_refuses_run_lock', 'postgres_server_backup_restore', 'backup_keeps_interrupted_proof_move',
                 'copy_failure_restores_then_releases_data_lock',
                 'failed_upgrade_restores_binary_with_live_mini_app', 'mini_app_failure_restores_both_services',
                 'successful_upgrade_restarts_real_mini_app', 'atomic_binary_install_and_rollback',
@@ -250,7 +253,7 @@ def main():
     with tarfile.open(base/'source.tar.gz', 'w:gz') as archive:
         inventory = {*FILES, *go_sources(ROOT), 'lab/REPAIR_SCENARIOS.md', 'lab/maintenance_service.py',
                      'lab/postgres_migration_e2e.py', 'lab/postgres_publish_e2e.py',
-                     'lab/postgres_runtime_e2e.py', 'lab/publish-driver/main.go'}
+                     'lab/postgres_runtime_e2e.py', 'lab/postgres_mini_app_e2e.py', 'lab/publish-driver/main.go'}
         for name in sorted(inventory):
             archive.add(ROOT/name, arcname=name, recursive=False)
     reproduce = ' '.join(shlex.quote(key + '=' + os.environ[key]) for key in (
@@ -351,7 +354,9 @@ def main():
                 migrate('runtime', source)
                 # Exercise starting from the schema used by an already-running installation.
                 sql('runtime', 'ALTER TABLE cpbot.publications DROP COLUMN photo; ALTER TABLE cpbot.jobs DROP COLUMN attempt_photo; ALTER TABLE cpbot.teachers DROP COLUMN region; ALTER TABLE cpbot.teachers DROP COLUMN contact; ALTER TABLE cpbot.teachers DROP COLUMN bidirectional; ALTER TABLE cpbot.teachers DROP COLUMN price; ALTER TABLE cpbot.teachers DROP COLUMN profile_photos; ALTER TABLE cpbot.teachers DROP COLUMN publish_profile_photos; ALTER TABLE cpbot.posts DROP COLUMN profile_album')
-                runtime_checks = exercise_runtime(base, source, sql, dsn('runtime'), JPEG)
+                command([pg_bin / 'createdb', 'membership'])
+                sql('membership', 'BEGIN;\n' + (ROOT / 'internal/pgstore/schema.sql').read_text() + '\nCOMMIT;')
+                runtime_checks = exercise_runtime(base, source, sql, dsn('runtime'), JPEG, dsn('membership'))
 
                 server_checks = exercise_server(base, source, executable, pg_bin, environment, command, sql, dsn('runtime'))
 

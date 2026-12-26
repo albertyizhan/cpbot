@@ -19,6 +19,7 @@ const publishedProof = `(coalesce(r.data->>'出击证明','') ~ '^[a-f0-9]{32}\.
 	SELECT 1 FROM (
 		SELECT p.binding,p.generation,p.message FROM cpbot.publications p
 		WHERE (p.cluster_id,p.review)=(r.cluster_id,r.id) AND to_jsonb(p)->'photo'='true'::jsonb
+		AND ` + pgstore.AvailableMessage + `
 		UNION ALL
 		SELECT p.binding,p.generation,p.message FROM cpbot.proof_publications p
 		WHERE (p.cluster_id,p.review)=(r.cluster_id,r.id)
@@ -26,7 +27,7 @@ const publishedProof = `(coalesce(r.data->>'出击证明','') ~ '^[a-f0-9]{32}\.
 	JOIN cpbot.bindings b ON (b.cluster_id,b.id)=(r.cluster_id,p.binding)
 	LEFT JOIN cpbot.posts t ON (t.cluster_id,t.binding,t.teacher)=(r.cluster_id,b.id,r.teacher)
 	WHERE b.active=1 AND p.message>0
-	AND ((b.mode='thread' AND p.generation=t.generation) OR (b.mode='feed' AND p.generation=1))
+	AND ` + pgstore.VisiblePublication + `
 ))`
 
 func (s *server) proof(w http.ResponseWriter, r *http.Request, ids []int64) error {

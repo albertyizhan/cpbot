@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"regexp"
 	"strconv"
 	"strings"
@@ -22,11 +21,37 @@ import (
 const maxProfilePhotos = 50
 
 type teacherEntry struct {
-	Name     string
-	User     *int64
-	Username *string
-	Profile  teacherprofile.Profile
-	Photos   []string
+	Name      string
+	User      *int64
+	Username  *string
+	Profile   teacherprofile.Profile
+	Photos    []string
+	version   string
+	published bool
+}
+
+// The form lives for a few minutes, not for the duration of a database lock.
+// Use the row version only for this edit, never as a persistent teacher ID.
+func readTeacherProfile(ctx context.Context, db queryDB, cid, id int64) (teacherEntry, error) {
+	var t teacherEntry
+	err := db.QueryRow(ctx, `SELECT name,coalesce(region,''),coalesce(contact,''),coalesce(bidirectional,''),
+		coalesce(price,''),profile_photos,publish_profile_photos,xmin::text FROM cpbot.teachers
+		WHERE (cluster_id,id)=($1,$2) AND deleted_at IS NULL`, cid, id).
+		Scan(&t.Name, &t.Profile.Region, &t.Profile.Contact, &t.Profile.Bidirectional, &t.Profile.Price, &t.Photos, &t.published, &t.version)
+	if errors.Is(err, pgx.ErrNoRows) {
+		err = pgstore.UserError("老师不存在或已进入回收站。")
+	}
+	return t, err
+}
+
+func (t teacherEntry) validateCaption() error {
+	if len(t.Photos) > 0 {
+		body := t.Profile.Text(t.Name) + "\n\n【综合评分】10.0 / 10"
+		if err := publish.ValidateProfileCaption(body); err != nil {
+			return pgstore.UserError(err.Error())
+		}
+	}
+	return nil
 }
 
 func (b *Bot) teacherAdminAction(ctx context.Context, uid int64, state panel, kind, arg string) (bool, error) {
@@ -40,11 +65,7 @@ func (b *Bot) teacherAdminAction(ctx context.Context, uid int64, state panel, ki
 		state.teacher = nil
 		return true, b.promptAdmin(ctx, uid, state, "admin.teachernew", "请发送一位老师的名称（1～80 字）。其余资料均可选填。", "admin")
 	case "admin.tprofile":
-		var t teacherEntry
-		err := b.db.QueryRow(ctx, `SELECT name,coalesce(region,''),coalesce(contact,''),coalesce(bidirectional,''),coalesce(price,''),profile_photos FROM cpbot.teachers WHERE (cluster_id,id)=($1,$2) AND deleted_at IS NULL`, state.cluster, id).Scan(&t.Name, &t.Profile.Region, &t.Profile.Contact, &t.Profile.Bidirectional, &t.Profile.Price, &t.Photos)
-		if errors.Is(err, pgx.ErrNoRows) {
-			return true, pgstore.UserError("老师不存在或已进入回收站。")
-		}
+		t, err := readTeacherProfile(ctx, b.db, state.cluster, id)
 		if err != nil {
 			return true, err
 		}
@@ -95,7 +116,7 @@ func (b *Bot) teacherAdminInput(ctx context.Context, uid int64, state panel, tex
 	switch state.input {
 	case "admin.teachernew":
 		entry := teacherEntry{Name: text}
-		if err := validateNewTeacher(ctx, b.db, state.cluster, entry.Name); err != nil {
+		if err := validateTeacherName(ctx, b.db, state.cluster, 0, entry.Name); err != nil {
 			return true, err
 		}
 		state.object, state.teacher = 0, &entry
@@ -221,14 +242,12 @@ func (b *Bot) teacherDetail(ctx context.Context, uid int64, state panel, id int6
 
 var teacherUsername = regexp.MustCompile(`^[a-z][a-z0-9_]{3,31}$`)
 
-func validateNewTeacher(ctx context.Context, db interface {
-	QueryRow(context.Context, string, ...any) pgx.Row
-}, cid int64, name string) error {
+func validateTeacherName(ctx context.Context, db queryDB, cid, except int64, name string) error {
 	if err := validTeacherName(name); err != nil {
 		return err
 	}
 	var found bool
-	if err := db.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM cpbot.teachers WHERE cluster_id=$1 AND name=$2)`, cid, name).Scan(&found); err != nil {
+	if err := db.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM cpbot.teachers WHERE cluster_id=$1 AND name=$2 AND id<>$3)`, cid, name, except).Scan(&found); err != nil {
 		return err
 	}
 	if found {
@@ -246,7 +265,7 @@ func validTeacherName(name string) error {
 
 func (b *Bot) addTeacher(ctx context.Context, cid, actor int64, entry teacherEntry) error {
 	return pgx.BeginFunc(ctx, b.db, func(tx pgx.Tx) error {
-		if err := validateNewTeacher(ctx, tx, cid, entry.Name); err != nil {
+		if err := validateTeacherName(ctx, tx, cid, 0, entry.Name); err != nil {
 			return err
 		}
 		var tid int64
@@ -288,8 +307,18 @@ func (b *Bot) setTeacher(ctx context.Context, uid, cid, id int64, kind, text str
 		var err error
 		switch kind {
 		case "trename":
-			if err := validTeacherName(text); err != nil {
+			if err := validateTeacherName(ctx, tx, cid, id, text); err != nil {
 				return err
+			}
+			t, loadErr := readTeacherProfile(ctx, tx, cid, id)
+			if loadErr != nil {
+				return loadErr
+			}
+			t.Name = text
+			if t.published {
+				if err := t.validateCaption(); err != nil {
+					return err
+				}
 			}
 			tag, err = tx.Exec(ctx, `UPDATE cpbot.teachers SET name=$3 WHERE (cluster_id,id)=($1,$2) AND deleted_at IS NULL`, cid, id, text)
 		case "tbind":
@@ -354,7 +383,9 @@ func (b *Bot) trashTeacher(ctx context.Context, uid, cid, id int64) error {
 		}
 		statements := []string{
 			`UPDATE cpbot.reviews SET status='trashed',expires=NULL WHERE (cluster_id,teacher)=($1,$2)`,
-			`UPDATE cpbot.jobs SET state='superseded' WHERE (cluster_id,teacher)=($1,$2) AND state IN ('pending','blocked')`,
+			`UPDATE cpbot.jobs SET state='superseded' WHERE (cluster_id,teacher)=($1,$2) AND state IN ('pending','blocked') AND kind<>'redactpost'`,
+			`UPDATE cpbot.jobs SET state='pending',due=0,error='' WHERE (cluster_id,teacher)=($1,$2)
+				AND kind='redactpost' AND target_message IS NOT NULL AND state IN ('done','superseded')`,
 		}
 		for _, sql := range statements {
 			if _, err := tx.Exec(ctx, sql, cid, id); err != nil {
@@ -369,7 +400,8 @@ func (b *Bot) trashTeacher(ctx context.Context, uid, cid, id int64) error {
 }
 
 func (b *Bot) purgeTeacher(ctx context.Context, uid, cid, id int64) error {
-	return pgx.BeginFunc(ctx, b.db, func(tx pgx.Tx) error {
+	var staged []string
+	err := pgx.BeginFunc(ctx, b.db, func(tx pgx.Tx) error {
 		var trash, pending bool
 		err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM cpbot.teachers WHERE (cluster_id,id)=($1,$2) AND deleted_at IS NOT NULL),
 			EXISTS(SELECT 1 FROM cpbot.jobs WHERE (cluster_id,teacher)=($1,$2) AND (kind IN('redact','redactproof','redactpost','gallery','withdraw','withdrawproof') OR state IN ('sending','uncertain')) AND state NOT IN('done','superseded'))`, cid, id).Scan(&trash, &pending)
@@ -384,7 +416,7 @@ func (b *Bot) purgeTeacher(ctx context.Context, uid, cid, id int64) error {
 		}
 		rows, err := tx.Query(ctx, `SELECT DISTINCT r.data->>'出击证明' FROM cpbot.reviews r WHERE (r.cluster_id,r.teacher)=($1,$2) AND coalesce(r.data->>'出击证明','')<>''
 			AND NOT EXISTS(SELECT 1 FROM cpbot.reviews x WHERE x.cluster_id=$1 AND x.teacher<>$2 AND x.data->>'出击证明'=r.data->>'出击证明')
-			AND NOT EXISTS(SELECT 1 FROM cpbot.drafts x WHERE x.cluster_id=$1 AND x.data->>'出击证明'=r.data->>'出击证明')`, cid, id)
+			AND NOT EXISTS(SELECT 1 FROM cpbot.drafts x WHERE x.cluster_id=$1 AND x.data->>'出击证明'=r.data->>'出击证明') ORDER BY 1`, cid, id)
 		if err != nil {
 			return err
 		}
@@ -412,23 +444,43 @@ func (b *Bot) purgeTeacher(ctx context.Context, uid, cid, id int64) error {
 			if err != nil {
 				return err
 			}
-			if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			moved, err := stageProof(path)
+			if err != nil {
 				return pgstore.UserError("证明图删除失败，请检查服务器文件权限后重试。")
+			}
+			if moved {
+				staged = append(staged, path)
 			}
 		}
 		return logAction(ctx, tx, cid, uid, "彻底删除回收站老师", id)
 	})
+	if err != nil {
+		// A lost connection can leave the outcome of COMMIT unknown. Let
+		// startup check the committed references in that case.
+		if b.db.IsClosed() {
+			return err
+		}
+		var failed error
+		for _, path := range staged {
+			failed = errors.Join(failed, restoreProof(path))
+		}
+		if failed != nil {
+			return fmt.Errorf("回滚证明图暂存：%w", failed)
+		}
+		return err
+	}
+	for _, path := range staged {
+		removeStagedProof(path)
+	}
+	return nil
 }
 
 func (b *Bot) saveTeacherForm(ctx context.Context, uid int64, state panel) error {
 	if len(state.teacher.Photos) > maxProfilePhotos {
 		return pgstore.UserError("图片超过 50 张，请清空后重新上传。")
 	}
-	if len(state.teacher.Photos) > 0 {
-		body := state.teacher.Profile.Text(state.teacher.Name) + "\n\n【综合评分】10.0 / 10"
-		if err := publish.ValidateProfileCaption(body); err != nil {
-			return pgstore.UserError(err.Error())
-		}
+	if err := state.teacher.validateCaption(); err != nil {
+		return err
 	}
 
 	if state.object == 0 {
@@ -441,13 +493,13 @@ func (b *Bot) saveTeacherForm(ctx context.Context, uid int64, state panel) error
 	profile := state.teacher.Profile
 	err := pgx.BeginFunc(ctx, b.db, func(tx pgx.Tx) error {
 		tag, err := tx.Exec(ctx, `UPDATE cpbot.teachers SET region=$3,contact=$4,bidirectional=$5,price=$6,profile_photos=$7,publish_profile_photos=true
-					WHERE (cluster_id,id)=($1,$2) AND deleted_at IS NULL`, state.cluster, state.object,
-			profile.Region, profile.Contact, profile.Bidirectional, profile.Price, state.teacher.Photos)
+			WHERE (cluster_id,id)=($1,$2) AND deleted_at IS NULL AND xmin::text=$8`, state.cluster, state.object,
+			profile.Region, profile.Contact, profile.Bidirectional, profile.Price, state.teacher.Photos, state.teacher.version)
 		if err != nil {
 			return err
 		}
 		if tag.RowsAffected() != 1 {
-			return pgstore.UserError("老师不存在或已进入回收站。")
+			return pgstore.UserError("老师资料已变更或已移入回收站，本次未保存。请点「取消 / 返回」查看最新资料后再修改。")
 		}
 		if err := queueTeacherSummary(ctx, tx, state.cluster, state.object); err != nil {
 			return err

@@ -485,9 +485,10 @@ func queueButtons(ctx context.Context, tx pgx.Tx, cid int64) error {
 		SELECT r.cluster_id,'commentbuttons',pub.binding,r.teacher,r.id,pub.generation FROM cpbot.publications pub
 		JOIN cpbot.bindings b ON (b.cluster_id,b.id)=(pub.cluster_id,pub.binding)
 		JOIN cpbot.reviews r ON (r.cluster_id,r.id)=(pub.cluster_id,pub.review) AND r.status='accepted'
-		LEFT JOIN cpbot.posts p ON (p.cluster_id,p.binding,p.teacher,p.generation)=(pub.cluster_id,pub.binding,r.teacher,pub.generation)
-		WHERE pub.cluster_id=$1 AND ((b.mode='thread' AND p.generation IS NOT NULL) OR (b.mode='feed' AND pub.generation=1))
+		LEFT JOIN cpbot.posts p ON (p.cluster_id,p.binding,p.teacher)=(pub.cluster_id,pub.binding,r.teacher)
+		WHERE pub.cluster_id=$1 AND NOT pub.missing AND ((b.mode='thread' AND pub.generation BETWEEN coalesce(p.history_from,p.generation) AND p.generation)
+			OR (b.mode='feed' AND pub.generation=1))
 		ON CONFLICT(cluster_id,kind,binding,teacher,review,generation) DO UPDATE SET state='pending',due=0,error=''
-		WHERE jobs.state NOT IN ('pending','sending')`, cid)
+		WHERE jobs.state NOT IN ('pending','sending','uncertain')`, cid)
 	return err
 }

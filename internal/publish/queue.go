@@ -32,9 +32,17 @@ type job struct {
 	id, cid, binding, teacher, review, revision, channel int64
 	kind, mode                                           string
 	discussion, post, root, generation, target           *int64
+	historyFrom, published                               *int64
+}
+
+func (j job) retainedReview() bool {
+	return j.published != nil && j.generation != nil && *j.published < *j.generation
 }
 
 func (j job) replica() int64 {
+	if j.retainedReview() {
+		return *j.published
+	}
 	if j.mode == "thread" && j.generation != nil {
 		return *j.generation
 	}
@@ -114,7 +122,9 @@ func (w *Worker) Tick(ctx context.Context, now time.Time) error {
 	}
 	var j job
 	err := w.db.QueryRow(ctx, `SELECT j.id,j.cluster_id,j.kind,j.binding,j.teacher,j.review,j.generation,
-		b.mode,b.chat_id,b.discussion,p.message,p.root,p.generation,j.target_message
+		b.mode,b.chat_id,b.discussion,p.message,p.root,p.generation,j.target_message,p.history_from,
+		CASE WHEN p.history_from IS NOT NULL AND j.kind IN ('comment','check','proof','commentbuttons')
+			THEN `+reviewLocation+` END
 		FROM cpbot.jobs j
 		JOIN cpbot.bindings b ON (b.cluster_id,b.id)=(j.cluster_id,j.binding)
 		JOIN cpbot.cluster_authorizations a ON a.cluster_id=j.cluster_id
@@ -126,7 +136,7 @@ func (w *Worker) Tick(ctx context.Context, now time.Time) error {
 		CASE j.kind WHEN 'health' THEN 0 WHEN 'post' THEN 1 WHEN 'checkpost' THEN 2 ELSE 3 END,
 		coalesce(r.data->>'时间',''),j.review,j.id LIMIT 1`, seconds(now), w.lastCID).
 		Scan(&j.id, &j.cid, &j.kind, &j.binding, &j.teacher, &j.review, &j.revision,
-			&j.mode, &j.channel, &j.discussion, &j.post, &j.root, &j.generation, &j.target)
+			&j.mode, &j.channel, &j.discussion, &j.post, &j.root, &j.generation, &j.target, &j.historyFrom, &j.published)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil
 	}
@@ -137,7 +147,7 @@ func (w *Worker) Tick(ctx context.Context, now time.Time) error {
 	if next := w.nextChat[j.destination()]; now.Before(next) {
 		return w.deferJob(ctx, j, next, "")
 	}
-	if j.mode == "thread" && j.root == nil && (j.kind == "comment" || j.kind == "check") {
+	if j.mode == "thread" && j.root == nil && !j.retainedReview() && (j.kind == "comment" || j.kind == "check") {
 		return w.deferJob(ctx, j, now.Add(10*time.Second), "等待频道自动转发到讨论组")
 	}
 	reason, err := w.waitForOtherJobs(ctx, j)
@@ -161,7 +171,7 @@ func (w *Worker) Tick(ctx context.Context, now time.Time) error {
 
 	result, err := w.send(ctx, j)
 	if err != nil {
-		return w.handleFailure(ctx, j, now, err)
+		return w.handleFailure(ctx, j, now, result, err)
 	}
 	return w.complete(ctx, j, result)
 }
@@ -178,14 +188,18 @@ func (w *Worker) waitForOtherJobs(ctx context.Context, j job) (string, error) {
 		EXISTS(SELECT 1 FROM cpbot.jobs x JOIN cpbot.reviews other ON (other.cluster_id,other.id)=(x.cluster_id,x.review)
 			JOIN cpbot.reviews current ON (current.cluster_id,current.id)=($1,$4)
 			WHERE $6 IN ('comment','check') AND x.cluster_id=$1 AND x.binding=$2 AND x.teacher=$3
-			AND x.generation=$7 AND x.kind='comment' AND x.state NOT IN ('done','superseded')
+			AND other.status='accepted' AND x.generation BETWEEN coalesce($9::bigint,$7::bigint) AND $7
+			AND x.kind='comment' AND x.state NOT IN ('done','superseded')
+			AND NOT EXISTS(SELECT 1 FROM cpbot.publications pub WHERE
+				(pub.cluster_id,pub.binding,pub.review)=(x.cluster_id,x.binding,x.review)
+				AND pub.generation BETWEEN coalesce($9,$7) AND $7)
 			AND NOT (x.state='blocked' AND x.error=$8)
 			AND (other.data->>'时间',other.id)<(current.data->>'时间',current.id))`,
-		j.cid, j.binding, j.teacher, j.review, j.id, j.kind, j.replica(), captionTooLongForPublish).Scan(&uncertain, &earlier)
+		j.cid, j.binding, j.teacher, j.review, j.id, j.kind, j.replica(), captionTooLongForPublish, j.historyFrom).Scan(&uncertain, &earlier)
 	if uncertain {
 		return "等待管理员核对上一次发送结果", err
 	}
-	if earlier {
+	if earlier && !j.retainedReview() {
 		return "等待较早评价发布完成", err
 	}
 	return "", err
@@ -221,12 +235,17 @@ func (w *Worker) complete(ctx context.Context, j job, result delivery) error {
 				if result.message > 0 {
 					message = &result.message
 				}
-				_, err = tx.Exec(ctx, `UPDATE cpbot.posts SET message=$4,root=NULL,generation=generation+1
+				_, err = tx.Exec(ctx, `UPDATE cpbot.posts SET message=$4,root=NULL,
+					history_from=coalesce(history_from,generation),generation=generation+1
 					WHERE (cluster_id,binding,teacher)=($1,$2,$3)`, j.cid, j.binding, j.teacher, message)
 			}
 		case "publications":
 			_, err = tx.Exec(ctx, `INSERT INTO cpbot.publications(cluster_id,binding,review,generation,message,chat_id,photo)
 				VALUES($1,$2,$3,$4,$5,$6,$7)`, j.cid, j.binding, j.review, j.replica(), result.message, j.destination(), result.photo)
+		case "restored":
+			// A successful retry (including "not modified") proves this copy exists.
+			_, err = tx.Exec(ctx, `UPDATE cpbot.publications SET missing=false
+				WHERE (cluster_id,binding,review,generation)=($1,$2,$3,$4)`, j.cid, j.binding, j.review, j.replica())
 		}
 		if err != nil {
 			return err
@@ -244,7 +263,9 @@ func (w *Worker) complete(ctx context.Context, j job, result delivery) error {
 				return err
 			}
 		case "gallery":
-			if result.retirePost {
+			// The final deletion also removes any legacy album link from a
+			// surviving text post, even when its earlier summary already ran.
+			if result.location == "gallery" && result.album == nil {
 				_, err := tx.Exec(ctx, `INSERT INTO cpbot.jobs(cluster_id,kind,binding,teacher,review,generation)
 					SELECT cluster_id,'summary',$2,id,0,$4 FROM cpbot.teachers
 					WHERE (cluster_id,id)=($1,$3) AND deleted_at IS NULL
@@ -259,7 +280,7 @@ func (w *Worker) complete(ctx context.Context, j job, result delivery) error {
 	})
 }
 
-func (w *Worker) handleFailure(ctx context.Context, j job, now time.Time, cause error) error {
+func (w *Worker) handleFailure(ctx context.Context, j job, now time.Time, result delivery, cause error) error {
 	var apiError *telegram.Error
 	var validation jobError
 	if errors.As(cause, &validation) {
@@ -276,7 +297,7 @@ func (w *Worker) handleFailure(ctx context.Context, j job, now time.Time, cause 
 	}
 	switch {
 	case unchanged(text):
-		return w.complete(ctx, j, delivery{})
+		return w.complete(ctx, j, result)
 	case apiError.Code == 429:
 		until := now.Add(time.Duration(max(1, apiError.RetryAfter)) * time.Second)
 		if until.After(w.nextGlobal) {
@@ -287,7 +308,7 @@ func (w *Worker) handleFailure(ctx context.Context, j job, now time.Time, cause 
 		return w.failJob(ctx, j, "uncertain", "请求结果不明，请核对后处理", false)
 	case missingMessage(text):
 		switch j.kind {
-		case "redact", "redactproof", "redactpost", "withdraw", "withdrawproof", "commentbuttons":
+		case "redact", "redactproof", "redactpost", "withdraw", "withdrawproof":
 			return w.complete(ctx, j, delivery{note: "远端消息已不存在"})
 		}
 		return w.handleMissing(ctx, j)
