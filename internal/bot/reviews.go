@@ -35,6 +35,22 @@ type panel struct {
 
 type choice struct{ label, action string }
 
+func (b *Bot) currentPanel(uid int64) panel {
+	b.stateMu.Lock()
+	defer b.stateMu.Unlock()
+	return b.panels[uid]
+}
+
+func (b *Bot) setPanel(uid int64, state panel) {
+	b.stateMu.Lock()
+	defer b.stateMu.Unlock()
+	if state.version == "" {
+		delete(b.panels, uid)
+	} else {
+		b.panels[uid] = state
+	}
+}
+
 func (b *Bot) show(ctx context.Context, uid int64, state panel, text string, rows [][]choice) error {
 	return b.showPanel(ctx, uid, state, text, rows, false, false)
 }
@@ -77,7 +93,7 @@ func (b *Bot) showPanel(ctx context.Context, uid int64, state panel, text string
 		err = b.api.Call(ctx, "editMessageText", params, nil)
 		if err == nil {
 			state.until = time.Now().Add(10 * time.Minute)
-			b.panels[uid] = state
+			b.setPanel(uid, state)
 			return nil
 		}
 		var remote *telegram.Error
@@ -92,7 +108,7 @@ func (b *Bot) showPanel(ctx context.Context, uid int64, state panel, text string
 	}
 	state.message = result.ID
 	state.until = time.Now().Add(10 * time.Minute)
-	b.panels[uid] = state
+	b.setPanel(uid, state)
 	return nil
 }
 
@@ -330,10 +346,25 @@ func (b *Bot) teacherName(ctx context.Context, cid, tid int64) (string, error) {
 
 func (b *Bot) teacherList(ctx context.Context, uid int64, state panel) error {
 	state.page = max(0, state.page)
-	rows, err := b.db.Query(ctx, `SELECT t.id,t.name FROM cpbot.teachers t`+teacherprofile.JoinPeople+`
-		WHERE t.cluster_id=$1 AND t.deleted_at IS NULL AND
-		(($2 NOT LIKE '@%' AND strpos(lower(t.name),lower($2))>0) OR lower((`+teacherprofile.Username+`) COLLATE "C")=lower(ltrim($2,'@') COLLATE "C"))
-		ORDER BY t.id LIMIT 9 OFFSET $3`, state.cluster, state.search, state.page*8)
+	query := `SELECT t.id,t.name FROM cpbot.teachers t `
+	args := []any{state.cluster, state.page * 8}
+	term := strings.TrimLeft(state.search, "@")
+	switch {
+	case state.search == "":
+		query += `WHERE t.cluster_id=$1 AND t.deleted_at IS NULL ORDER BY t.id LIMIT 9 OFFSET $2`
+	case term == "":
+		query += teacherprofile.JoinPeople + `WHERE t.cluster_id=$1 AND t.deleted_at IS NULL AND ` + teacherprofile.Username + `='' ORDER BY t.id LIMIT 9 OFFSET $2`
+	default:
+		const exact = `=lower($2 COLLATE "C")`
+		query = `SELECT id,name FROM (
+			(SELECT t.cluster_id,t.id,t.name FROM cpbot.teachers t WHERE t.cluster_id=ANY($1) AND ` + teacherprofile.NameMatch + `
+			 ORDER BY t.cluster_id,t.id LIMIT ($4::bigint+9))
+			UNION ` + teacherprofile.SavedUsername + exact + `
+			UNION ` + teacherprofile.ObservedUsername + exact + `
+		) hit ORDER BY id LIMIT 9 OFFSET $4`
+		args = []any{[]int64{state.cluster}, term, term != state.search, state.page * 8}
+	}
+	rows, err := b.db.Query(ctx, query, args...)
 	if err != nil {
 		return err
 	}
@@ -369,11 +400,10 @@ func (b *Bot) teacherList(ctx context.Context, uid int64, state panel) error {
 
 var reviewStart = regexp.MustCompile(`^(?:c([1-9][0-9]{0,18})_)?(review|edit|delete)_([0-9]{1,19})$`)
 
-func (b *Bot) privateMessage(ctx context.Context, msg telegram.Message) error {
+func (b *Bot) privateMessage(ctx context.Context, msg telegram.Message, state panel) error {
 	uid := msg.From.ID
 	text := strings.TrimSpace(msg.Text)
 	parts := strings.Fields(text)
-	state, valid := b.panels[uid]
 	if len(parts) != 0 && strings.HasPrefix(parts[0], "/") {
 		command, suffix, _ := strings.Cut(parts[0], "@")
 		if suffix != "" && !strings.EqualFold(suffix, b.me.Username) {
@@ -386,7 +416,7 @@ func (b *Bot) privateMessage(ctx context.Context, msg telegram.Message) error {
 			return b.registerPrompt(ctx, uid, panel{})
 		}
 		if command == "/start" || command == "/cancel" {
-			delete(b.panels, uid)
+			b.setPanel(uid, panel{})
 			if command == "/start" && len(parts) == 2 {
 				if match := reviewStart.FindStringSubmatch(parts[1]); match != nil {
 					cid := int64(1)
@@ -410,7 +440,7 @@ func (b *Bot) privateMessage(ctx context.Context, msg telegram.Message) error {
 			return b.home(ctx, uid, panel{})
 		}
 	}
-	if !valid || state.input == "" || time.Now().After(state.until) {
+	if state.input == "" || time.Now().After(state.until) {
 		return nil
 	}
 	if strings.HasPrefix(state.input, "admin.") {
@@ -492,12 +522,10 @@ func (b *Bot) chooseTeacher(ctx context.Context, uid int64, state panel, tid int
 	return b.draft(ctx, uid, state, "")
 }
 
-func (b *Bot) callback(ctx context.Context, q telegram.Callback) error {
-	state := b.panels[q.From.ID]
-	nonce, index, _ := strings.Cut(q.Data, "|")
-	action, ok := state.actions[index]
+func (b *Bot) callback(ctx context.Context, q telegram.Callback, state panel, action string) error {
+	nonce, _, _ := strings.Cut(q.Data, "|")
 	if q.Message == nil || q.Message.Chat.Type != "private" || q.Message.Chat.ID != q.From.ID ||
-		q.Message.ID != state.message || !ok || nonce != state.version || time.Now().After(state.until) {
+		q.Message.ID != state.message || action == "" || nonce != state.version || time.Now().After(state.until) {
 		return b.alert(ctx, q.ID, "此按钮已过期，请发送 /start。", true)
 	}
 	if err := b.alert(ctx, q.ID, "", false); err != nil {
@@ -594,7 +622,7 @@ func (b *Bot) action(ctx context.Context, user telegram.User, state panel, actio
 		}
 		return b.draft(ctx, user.ID, state, "已移除出击证明。")
 	case "submit":
-		review, err := pgstore.Submit(ctx, b.db, b.source, state.cluster, user.ID, state.submitted, user, time.Now())
+		review, err := pgstore.Submit(ctx, b.owner, b.source, state.cluster, user.ID, state.submitted, user, time.Now())
 		if err != nil {
 			return err
 		}

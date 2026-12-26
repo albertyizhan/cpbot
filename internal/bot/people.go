@@ -5,10 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/jackc/pgx/v5/pgconn"
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -16,6 +16,7 @@ import (
 	"cpbot/internal/pgstore"
 	"cpbot/internal/telegram"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 type person struct {
@@ -111,7 +112,21 @@ func observePerson(ctx context.Context, tx pgx.Tx, cid int64, user telegram.User
 	return p, err
 }
 
+// A handle can move between accounts. Serialize only identity resolution and
+// creation in that cluster, not the membership API requests or card rendering.
+func (b *Bot) identityLock(cid int64) *sync.Mutex {
+	b.stateMu.Lock()
+	defer b.stateMu.Unlock()
+	if b.identities[cid] == nil {
+		b.identities[cid] = new(sync.Mutex)
+	}
+	return b.identities[cid]
+}
+
 func (b *Bot) observe(ctx context.Context, cid int64, user telegram.User, stamp int64, chat *telegram.Chat, present bool, joined *int64) (person, error) {
+	lock := b.identityLock(cid)
+	lock.Lock()
+	defer lock.Unlock()
 	var p person
 	err := pgx.BeginFunc(ctx, b.db, func(tx pgx.Tx) error {
 		var err error
@@ -153,8 +168,10 @@ func (b *Bot) observePrivateTeacher(ctx context.Context, user telegram.User, sta
 	if user.ID <= 0 || user.IsBot {
 		return nil
 	}
-	rows, err := b.db.Query(ctx, `SELECT t.cluster_id FROM cpbot.teachers t JOIN cpbot.cluster_authorizations a USING(cluster_id)
-		WHERE t.deleted_at IS NULL AND (t.user_id=$1 OR t.user_id IS NULL AND lower(t.username COLLATE "C")=$2)`,
+	rows, err := b.db.Query(ctx, `SELECT a.cluster_id FROM cpbot.cluster_authorizations a
+		WHERE EXISTS (SELECT 1 FROM cpbot.teachers t WHERE t.cluster_id=a.cluster_id AND t.user_id=$1 AND t.deleted_at IS NULL)
+		OR EXISTS (SELECT 1 FROM cpbot.teachers t WHERE t.cluster_id=a.cluster_id AND t.user_id IS NULL
+			AND lower(t.username COLLATE "C")=$2 AND t.deleted_at IS NULL)`,
 		user.ID, strings.ToLower(user.Username))
 	if err != nil {
 		return err
@@ -254,6 +271,9 @@ func (b *Bot) resolve(ctx context.Context, cid int64, t target) (person, string,
 		return p, "", err
 	}
 	if t.username != "" {
+		lock := b.identityLock(cid)
+		lock.Lock()
+		defer lock.Unlock()
 		p, err := readPerson(b.db.QueryRow(ctx, `SELECT `+personFields+` FROM cpbot.people WHERE cluster_id=$1 AND lower(username COLLATE "C")=$2`, cid, t.username))
 		if errors.Is(err, pgx.ErrNoRows) {
 			p, err = readPerson(b.db.QueryRow(ctx, `INSERT INTO cpbot.people(cluster_id,username) VALUES($1,$2) RETURNING `+personFields, cid, t.username))
@@ -286,8 +306,11 @@ func (b *Bot) lookupPrompt(ctx context.Context, uid int64, state panel) error {
 func (b *Bot) lookupMessage(ctx context.Context, msg telegram.Message, state panel) error {
 	uid := msg.From.ID
 	if id, err := strconv.ParseInt(strings.TrimSpace(msg.Text), 10, 64); err == nil && id > 0 {
+		lock := b.identityLock(state.cluster)
+		lock.Lock()
 		p, err := readPerson(b.db.QueryRow(ctx, `INSERT INTO cpbot.people(cluster_id,user_id) VALUES($1,$2)
 			ON CONFLICT(cluster_id,user_id) DO UPDATE SET user_id=excluded.user_id RETURNING `+personFields, state.cluster, id))
+		lock.Unlock()
 		if err != nil {
 			return err
 		}

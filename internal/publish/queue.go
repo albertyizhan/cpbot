@@ -114,6 +114,30 @@ func (w *Worker) PollTimeout(ctx context.Context) (int, error) {
 	return 20, err
 }
 
+// Read the first due job from each active binding's ordered index. Only these
+// heads compete for the next turn; resolve post history for the winner alone.
+const nextJob = `SELECT j.id,j.cluster_id,j.kind,j.binding,j.teacher,j.review,j.generation,
+	j.mode,j.chat_id,j.discussion,p.message,p.root,p.generation,j.target_message,p.history_from,
+	CASE WHEN p.history_from IS NOT NULL AND j.kind IN ('comment','check','proof','commentbuttons')
+		THEN ` + reviewLocation + ` END
+	FROM (
+		SELECT head.*,b.mode,b.chat_id,b.discussion
+		FROM cpbot.bindings b
+		JOIN cpbot.cluster_authorizations a USING(cluster_id)
+		LEFT JOIN cpbot.settings s ON (s.cluster_id,s.key)=(b.cluster_id,'publishing_paused')
+		CROSS JOIN LATERAL (
+			SELECT j.*, CASE j.kind WHEN 'health' THEN 0 WHEN 'post' THEN 1 WHEN 'checkpost' THEN 2 ELSE 3 END AS priority,
+				coalesce(j.review_date,'') AS stamp
+			FROM cpbot.jobs j
+			WHERE (j.cluster_id,j.binding)=(b.cluster_id,b.id) AND j.state='pending' AND j.due<=$1
+			ORDER BY priority,stamp,j.review,j.id LIMIT 1
+		) head
+		WHERE b.active=1 AND s.value IS DISTINCT FROM '1'
+		ORDER BY b.cluster_id<=$2,b.cluster_id,head.priority,head.stamp,head.review,head.id LIMIT 1
+	) j
+	LEFT JOIN cpbot.posts p ON (p.cluster_id,p.binding,p.teacher)=(j.cluster_id,j.binding,j.teacher)
+	LEFT JOIN cpbot.reviews r ON (r.cluster_id,r.id)=(j.cluster_id,j.review)`
+
 // Tick claims one ready job, makes its Telegram request outside the transaction,
 // then commits the new message location and state together.
 func (w *Worker) Tick(ctx context.Context, now time.Time) error {
@@ -121,20 +145,7 @@ func (w *Worker) Tick(ctx context.Context, now time.Time) error {
 		return nil
 	}
 	var j job
-	err := w.db.QueryRow(ctx, `SELECT j.id,j.cluster_id,j.kind,j.binding,j.teacher,j.review,j.generation,
-		b.mode,b.chat_id,b.discussion,p.message,p.root,p.generation,j.target_message,p.history_from,
-		CASE WHEN p.history_from IS NOT NULL AND j.kind IN ('comment','check','proof','commentbuttons')
-			THEN `+reviewLocation+` END
-		FROM cpbot.jobs j
-		JOIN cpbot.bindings b ON (b.cluster_id,b.id)=(j.cluster_id,j.binding)
-		JOIN cpbot.cluster_authorizations a ON a.cluster_id=j.cluster_id
-		LEFT JOIN cpbot.settings s ON (s.cluster_id,s.key)=(j.cluster_id,'publishing_paused')
-		LEFT JOIN cpbot.reviews r ON (r.cluster_id,r.id)=(j.cluster_id,j.review)
-		LEFT JOIN cpbot.posts p ON (p.cluster_id,p.binding,p.teacher)=(j.cluster_id,j.binding,j.teacher)
-		WHERE j.state='pending' AND j.due<=$1 AND b.active=1 AND s.value IS DISTINCT FROM '1'
-		ORDER BY j.cluster_id<=$2,j.cluster_id,
-		CASE j.kind WHEN 'health' THEN 0 WHEN 'post' THEN 1 WHEN 'checkpost' THEN 2 ELSE 3 END,
-		coalesce(r.data->>'时间',''),j.review,j.id LIMIT 1`, seconds(now), w.lastCID).
+	err := w.db.QueryRow(ctx, nextJob, seconds(now), w.lastCID).
 		Scan(&j.id, &j.cid, &j.kind, &j.binding, &j.teacher, &j.review, &j.revision,
 			&j.mode, &j.channel, &j.discussion, &j.post, &j.root, &j.generation, &j.target, &j.historyFrom, &j.published)
 	if errors.Is(err, pgx.ErrNoRows) {

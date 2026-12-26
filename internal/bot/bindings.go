@@ -369,18 +369,8 @@ func (b *Bot) bindingInput(ctx context.Context, uid int64, state panel, text str
 				return err
 			}
 			if state.mode == "thread" {
-				rows, err := tx.Query(ctx, `SELECT id FROM cpbot.teachers WHERE cluster_id=$1 AND deleted_at IS NULL`, state.cluster)
-				if err != nil {
+				if err := publish.EnsureBindingPosts(ctx, tx, state.cluster, bid); err != nil {
 					return err
-				}
-				ids, err := pgx.CollectRows(rows, pgx.RowTo[int64])
-				if err != nil {
-					return err
-				}
-				for _, tid := range ids {
-					if err := publish.EnsurePost(ctx, tx, state.cluster, bid, tid); err != nil {
-						return err
-					}
 				}
 			}
 			return logAction(ctx, tx, state.cluster, uid, "绑定 "+state.mode, chat.ID)

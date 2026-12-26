@@ -82,10 +82,19 @@ def exercise(base, source, command, sql, dsn):
     try:
         # Upgrade the common installed schema: photos already exist, cleanup
         # target metadata does not. Re-running startup remains safe.
-        q('ALTER TABLE cpbot.jobs DROP COLUMN target_message; ALTER TABLE cpbot.posts DROP COLUMN history_from; '
+        q('DROP INDEX cpbot.teachers_name_chars, cpbot.teachers_lower_name, cpbot.teachers_name_order, '
+          'cpbot.reviews_accepted_feed, cpbot.reviews_accepted_teacher_time, cpbot.jobs_pending_review; '
+          'DROP TRIGGER set_job_date ON cpbot.jobs; DROP TRIGGER refresh_job_dates ON cpbot.reviews; '
+          'ALTER TABLE cpbot.jobs DROP COLUMN review_date; '
+          "UPDATE cpbot.jobs SET state='pending' WHERE (cluster_id,kind)=(1,'proof'); "
+          'ALTER TABLE cpbot.jobs DROP COLUMN target_message; ALTER TABLE cpbot.posts DROP COLUMN history_from; '
           'ALTER TABLE cpbot.publications DROP COLUMN missing')
         drive({'operation': 'upgrade'}, {'operation': 'upgrade'})
         assert q("SELECT count(*) FROM information_schema.columns WHERE table_schema='cpbot' AND table_name='jobs' AND column_name='target_message'") == '1'
+        assert q("SELECT count(*) FROM pg_indexes WHERE schemaname='cpbot' AND indexname IN "
+                 "('teachers_name_chars','teachers_lower_name','teachers_name_order','reviews_accepted_feed',"
+                 "'reviews_accepted_teacher_time','jobs_pending_pick','jobs_pending_review')") == '7'
+        assert q("SELECT review_date FROM cpbot.jobs WHERE (cluster_id,kind)=(1,'proof')") == '2026-11-22'
         proof_id = int(q("SELECT id FROM cpbot.jobs WHERE cluster_id=1 AND kind='proof'"))
         q("UPDATE cpbot.jobs SET state='done' WHERE kind='summary'")
         q("UPDATE cpbot.jobs SET state='sending' WHERE cluster_id=1 AND kind='proof'")
@@ -501,7 +510,56 @@ def exercise(base, source, command, sql, dsn):
         assert calls[1]['params']['message_id'] == 910 and '已失效' in calls[1]['params']['text']
         assert calls[1]['params']['reply_markup'] == {'inline_keyboard': []}
 
-        return ['delete_legacy_post_before_captioned_album_and_retry_after_manual_delete', 'teacher_profile_summary_format_html_escape_and_inline_review_link', 'pending_proof_no_blind_retry', 'admin_remote_id_registration', 'replica_rebuild',
+        # Only one head per binding should be needed to preserve the global order.
+        q("""UPDATE cpbot.jobs SET due=1000000000000 WHERE state='pending';
+            INSERT INTO cpbot.chat_ownership VALUES(-1009001,1),(-1009002,2),(-1009003,1),(-1009004,1);
+            INSERT INTO cpbot.bindings(cluster_id,id,mode,chat_id,title,active) VALUES
+                (1,501,'feed',-1009001,'甲',1),(2,501,'feed',-1009002,'乙',1),
+                (1,502,'feed',-1009003,'丙',1),(1,503,'feed',-1009004,'停用',0);
+            INSERT INTO cpbot.teachers(cluster_id,id,name) VALUES(1,900,'甲老师'),(2,900,'乙老师');
+            INSERT INTO cpbot.reviews(cluster_id,id,author,identity,teacher,data,anonymous,status,created,submission)
+                SELECT c,i,author,identity,900,data-'出击证明',anonymous,'accepted',created,'order-'||i
+                FROM cpbot.reviews CROSS JOIN generate_series(900,904) i CROSS JOIN generate_series(1,2) c
+                WHERE (cluster_id,id)=(2,101);
+            INSERT INTO cpbot.jobs(cluster_id,binding,kind,teacher,review,due) VALUES
+                (1,503,'feed',900,900,0),(1,501,'feed',900,901,1000000000000),
+                (1,501,'feed',900,903,0),(1,501,'feed',900,902,0),(1,502,'feed',900,904,0),
+                (2,501,'feed',900,903,0),(2,501,'feed',900,904,0);
+            UPDATE cpbot.jobs SET state='blocked' WHERE (cluster_id,review)=(2,904);
+            UPDATE cpbot.reviews SET data=data||'{"时间":"2020-01-01"}' WHERE id=904;
+            UPDATE cpbot.jobs SET state='pending' WHERE (cluster_id,review)=(2,904);""")
+        drive(*(timed('tick', later+50+i*2) for i in range(5)),
+              expected=[success('sendMessage', {'message_id': 10000+i}) for i in range(5)])
+        assert q('SELECT cluster_id,binding,review FROM cpbot.publications WHERE binding>=501 ORDER BY message') == (
+            '1|502|904\n2|501|904\n1|501|902\n2|501|903\n1|501|903')
+        # A reversed pair must rebuild just that thread. A lower message number
+        # in a different teacher's thread is not a reversal.
+        q("""INSERT INTO cpbot.clusters(id,name) VALUES(4,'巡检');
+            INSERT INTO cpbot.cluster_authorizations VALUES(4);
+            INSERT INTO cpbot.chat_ownership SELECT -1009200-i,4 FROM generate_series(1,6) i;
+            INSERT INTO cpbot.bindings(cluster_id,id,mode,chat_id,discussion,title,active) VALUES
+                (4,1,'thread',-1009201,-1009202,'甲',1),(4,2,'thread',-1009203,-1009204,'乙',1),
+                (4,3,'thread',-1009205,-1009206,'丙',0);
+            INSERT INTO cpbot.teachers(cluster_id,id,name,deleted_at) VALUES(4,1,'甲',NULL),(4,2,'乙',NULL),(4,3,'已删除',1);
+            INSERT INTO cpbot.posts(cluster_id,binding,teacher,message,root) VALUES
+                (4,1,1,110,111),(4,2,1,100,101),(4,2,2,50,51),(4,2,3,10,11),(4,3,1,60,61);
+            INSERT INTO cpbot.reviews(cluster_id,id,author,identity,teacher,data,anonymous,status,created,submission)
+                SELECT 4,i,1,'{}',(i+1)/2,jsonb_build_object('时间','2026-11-0'||i),1,'accepted',i,'batch-'||i
+                FROM generate_series(1,5) i;
+            INSERT INTO cpbot.publications(cluster_id,binding,review,generation,message,chat_id) VALUES
+                (4,1,1,1,121,-1009202),(4,1,2,1,120,-1009202),
+                (4,2,1,1,102,-1009204),(4,2,2,1,103,-1009204),(4,2,3,1,55,-1009204);
+            INSERT INTO cpbot.proof_publications VALUES(4,1,1,1,122,-1009202),(4,2,3,1,56,-1009204);""")
+        drive(timed('nightly', later+86400))
+        assert q('SELECT binding,teacher,generation,message FROM cpbot.posts WHERE cluster_id=4 ORDER BY 1,2') == (
+            '1|1|2|\n1|2|1|\n2|1|1|100\n2|2|1|50\n2|3|1|10\n3|1|1|60')
+        assert q("SELECT kind,count(*) FROM cpbot.jobs WHERE cluster_id=4 AND kind IN ('check','checkpost','health','proof') "
+                 "GROUP BY kind ORDER BY kind") == 'check|8\ncheckpost|4\nhealth|2\nproof|1'
+        assert q("SELECT binding,review,review_date FROM cpbot.jobs WHERE cluster_id=4 AND kind='proof'") == '2|3|2026-11-03'
+        assert q("SELECT count(*) FROM cpbot.jobs WHERE cluster_id=4 AND (binding=3 OR teacher=3)") == '0'
+        assert q("SELECT target_message FROM cpbot.jobs WHERE cluster_id=4 AND kind='redactpost'") == '110'
+        return ['nightly_batch_rebuilds_only_misordered_live_replica', 'round_robin_binding_heads_corrected_dates_and_retries',
+                'delete_legacy_post_before_captioned_album_and_retry_after_manual_delete', 'teacher_profile_summary_format_html_escape_and_inline_review_link', 'pending_proof_no_blind_retry', 'admin_remote_id_registration', 'replica_rebuild',
                 'automatic_forward_wait_and_mapping', 'thread_photo_comment_markup', 'single_multipart_photo_and_caption',
                 'telegram_429_and_global_pacing', 'telegram_502_uncertain', 'admin_confirmation_preserves_photo_type',
                 'nightly_once_per_day', 'paused_cluster_excluded', 'withdrawn_proof_replaced', 'invalid_binding_blocked',

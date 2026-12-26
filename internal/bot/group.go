@@ -24,8 +24,8 @@ func (b *Bot) groupRoute(ctx context.Context, chat int64) (cid int64, target, lo
 }
 
 func (b *Bot) groupMessage(ctx context.Context, msg telegram.Message, edited bool) error {
-	forward, err := b.publisher.AutomaticForward(ctx, msg)
-	if err != nil || forward {
+	if msg.AutomaticForward {
+		_, err := b.publisher.AutomaticForward(ctx, msg)
 		return err
 	}
 	cid, targetGroup, lookup, err := b.groupRoute(ctx, msg.Chat.ID)
@@ -138,6 +138,8 @@ func (b *Bot) groupLookupCard(ctx context.Context, cid int64, p person, chat tel
 }
 
 func (b *Bot) shouldReply(chat, person int64) bool {
+	b.stateMu.Lock()
+	defer b.stateMu.Unlock()
 	now, key := time.Now(), [2]int64{chat, person}
 	if now.Before(b.triggers[key]) {
 		return false

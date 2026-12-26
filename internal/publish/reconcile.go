@@ -90,23 +90,38 @@ const reviewLocation = `(SELECT max(pub.generation) FROM cpbot.publications pub
 
 // EnsurePost seeds one teacher replica and plans the reviews still needed there.
 func EnsurePost(ctx context.Context, tx pgx.Tx, cid, bid, tid int64) error {
-	_, err := tx.Exec(ctx, `INSERT INTO cpbot.posts(cluster_id,binding,teacher) VALUES($1,$2,$3)
-		ON CONFLICT (cluster_id,binding,teacher) DO NOTHING`, cid, bid, tid)
+	return ensurePosts(ctx, tx, `SELECT $1::bigint AS cluster_id,$2::bigint AS binding,$3::bigint AS teacher`, cid, bid, tid)
+}
+
+const threadTargets = `SELECT b.cluster_id,b.id AS binding,t.id AS teacher FROM cpbot.bindings b
+	JOIN cpbot.teachers t USING (cluster_id)
+	WHERE b.cluster_id=$1 AND b.mode='thread' AND b.active=1 AND t.deleted_at IS NULL`
+
+// EnsureBindingPosts seeds a newly bound thread in two statements regardless of teacher count.
+func EnsureBindingPosts(ctx context.Context, tx pgx.Tx, cid, bid int64) error {
+	return ensurePosts(ctx, tx, threadTargets+` AND b.id=$2`, cid, bid)
+}
+
+func ensurePosts(ctx context.Context, tx pgx.Tx, targets string, args ...any) error {
+	_, err := tx.Exec(ctx, `INSERT INTO cpbot.posts(cluster_id,binding,teacher) `+targets+`
+		ON CONFLICT (cluster_id,binding,teacher) DO NOTHING`, args...)
 	if err != nil {
 		return err
 	}
-	_, err = tx.Exec(ctx, `INSERT INTO cpbot.jobs(cluster_id,kind,binding,teacher,review,generation)
-		SELECT cluster_id,'post',binding,teacher,0,generation FROM cpbot.posts
-		WHERE (cluster_id,binding,teacher)=($1,$2,$3) AND message IS NULL
+	_, err = tx.Exec(ctx, `WITH replicas AS (
+		SELECT p.* FROM cpbot.posts p JOIN (`+targets+`) target USING(cluster_id,binding,teacher)
+	)
+	INSERT INTO cpbot.jobs(cluster_id,kind,binding,teacher,review,generation,review_date)
+		SELECT cluster_id,'post',binding,teacher,0,generation,NULL FROM replicas WHERE message IS NULL
 		UNION ALL
-		SELECT p.cluster_id,'comment',p.binding,p.teacher,r.id,p.generation FROM cpbot.posts p
+		SELECT p.cluster_id,'comment',p.binding,p.teacher,r.id,p.generation,r.data->>'时间' FROM replicas p
 		JOIN cpbot.reviews r ON (r.cluster_id,r.teacher)=(p.cluster_id,p.teacher) AND r.status='accepted'
-		WHERE (p.cluster_id,p.binding,p.teacher)=($1,$2,$3)
-		AND (p.history_from IS NULL OR (`+reviewLocation+` IS NULL AND NOT EXISTS (
+		WHERE p.history_from IS NULL OR (`+reviewLocation+` IS NULL AND NOT EXISTS (
 			SELECT 1 FROM cpbot.jobs j WHERE (j.cluster_id,j.binding,j.teacher,j.review)=(p.cluster_id,p.binding,p.teacher,r.id)
 			AND j.kind='comment' AND j.generation BETWEEN p.history_from AND p.generation
-			AND j.state NOT IN ('done','superseded'))))
-		ON CONFLICT (cluster_id,kind,binding,teacher,review,generation) DO NOTHING`, cid, bid, tid)
+			AND j.state NOT IN ('done','superseded')))
+		ORDER BY binding,teacher
+		ON CONFLICT (cluster_id,kind,binding,teacher,review,generation) DO NOTHING`, args...)
 	return err
 }
 
@@ -157,52 +172,49 @@ func scheduleCluster(ctx context.Context, tx pgx.Tx, cid, revision int64, day st
 	if err != nil {
 		return err
 	}
-	rows, err := tx.Query(ctx, `SELECT b.id AS binding,t.id AS teacher FROM cpbot.bindings b
-		JOIN cpbot.teachers t USING (cluster_id)
-		WHERE b.cluster_id=$1 AND b.mode='thread' AND b.active=1 AND t.deleted_at IS NULL ORDER BY b.id,t.id`, cid)
+	if err := ensurePosts(ctx, tx, threadTargets, cid); err != nil {
+		return err
+	}
+	// Compare message order only within each current replica. Only damaged
+	// replicas need individual rebuilds; enqueue checks against the new generations.
+	const replicas = `WITH replicas AS (
+		SELECT p.* FROM cpbot.posts p JOIN (` + threadTargets + `) target USING(cluster_id,binding,teacher)
+	) `
+	rows, err := tx.Query(ctx, replicas+`SELECT DISTINCT binding,teacher FROM (
+		SELECT p.binding,p.teacher,pub.message,lag(pub.message) OVER (
+			PARTITION BY p.binding,p.teacher ORDER BY r.data->>'时间',r.id) AS previous
+		FROM replicas p JOIN cpbot.publications pub ON (p.cluster_id,p.binding,p.generation)=(pub.cluster_id,pub.binding,pub.generation)
+		JOIN cpbot.reviews r ON (r.cluster_id,r.id,r.teacher)=(pub.cluster_id,pub.review,p.teacher)
+		WHERE r.status='accepted'
+	) seq WHERE previous>message ORDER BY binding,teacher`, cid)
 	if err != nil {
 		return err
 	}
 	type replica struct{ Binding, Teacher int64 }
-	replicas, err := pgx.CollectRows(rows, pgx.RowToStructByPos[replica])
+	misplaced, err := pgx.CollectRows(rows, pgx.RowToStructByPos[replica])
 	if err != nil {
 		return err
 	}
-	for _, r := range replicas {
-		if err := EnsurePost(ctx, tx, cid, r.Binding, r.Teacher); err != nil {
+	for _, r := range misplaced {
+		if err := rebuild(ctx, tx, cid, r.Binding, r.Teacher, false); err != nil {
 			return err
 		}
-		var misplaced bool
-		err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM (
-			SELECT pub.message,lag(pub.message) OVER (ORDER BY r.data->>'时间',r.id) AS previous
-			FROM cpbot.posts p JOIN cpbot.publications pub ON (p.cluster_id,p.binding,p.generation)=(pub.cluster_id,pub.binding,pub.generation)
-			JOIN cpbot.reviews r ON (r.cluster_id,r.id,r.teacher)=(pub.cluster_id,pub.review,p.teacher)
-			WHERE (p.cluster_id,p.binding,p.teacher)=($1,$2,$3) AND r.status='accepted'
-		) seq WHERE previous>message)`, cid, r.Binding, r.Teacher).Scan(&misplaced)
-		if err != nil {
-			return err
-		}
-		if misplaced {
-			if err := rebuild(ctx, tx, cid, r.Binding, r.Teacher, false); err != nil {
-				return err
-			}
-		}
-		if err := Enqueue(ctx, tx, cid, "checkpost", r.Binding, r.Teacher, 0, revision); err != nil {
-			return err
-		}
-		_, err = tx.Exec(ctx, `INSERT INTO cpbot.jobs(cluster_id,kind,binding,teacher,review,generation)
-			SELECT $1,k.kind,$2,$3,r.id,$4 FROM cpbot.reviews r JOIN cpbot.posts p
-			ON (p.cluster_id,p.binding,p.teacher)=(r.cluster_id,$2,r.teacher)
-			CROSS JOIN (VALUES ('check'),('proof')) AS k(kind)
-			WHERE (r.cluster_id,r.teacher)=($1,$3) AND r.status='accepted'
-			AND (p.history_from IS NULL OR coalesce(`+reviewLocation+`,p.generation)=p.generation)
-			AND (k.kind='check' OR EXISTS (
-				SELECT 1 FROM cpbot.proof_publications proof
-				WHERE (proof.cluster_id,proof.binding,proof.generation,proof.review)=(p.cluster_id,p.binding,p.generation,r.id)))
-			ON CONFLICT (cluster_id,kind,binding,teacher,review,generation) DO NOTHING`, cid, r.Binding, r.Teacher, revision)
-		if err != nil {
-			return err
-		}
+	}
+	_, err = tx.Exec(ctx, replicas+`INSERT INTO cpbot.jobs(cluster_id,kind,binding,teacher,review,generation,review_date)
+		SELECT cluster_id,'checkpost' AS kind,binding,teacher,0 AS review,$2::bigint,NULL FROM replicas
+		UNION ALL
+		SELECT p.cluster_id,k.kind,p.binding,p.teacher,r.id,$2,r.data->>'时间'
+		FROM replicas p JOIN cpbot.reviews r ON (r.cluster_id,r.teacher)=(p.cluster_id,p.teacher)
+		CROSS JOIN (VALUES ('check'),('proof')) AS k(kind)
+		WHERE r.status='accepted'
+		AND (p.history_from IS NULL OR coalesce(`+reviewLocation+`,p.generation)=p.generation)
+		AND (k.kind='check' OR EXISTS (
+			SELECT 1 FROM cpbot.proof_publications proof
+			WHERE (proof.cluster_id,proof.binding,proof.generation,proof.review)=(p.cluster_id,p.binding,p.generation,r.id)))
+		ORDER BY binding,teacher,review,kind
+		ON CONFLICT (cluster_id,kind,binding,teacher,review,generation) DO NOTHING`, cid, revision)
+	if err != nil {
+		return err
 	}
 	// Keep the latest inspection marker for each location. Publication and
 	// cleanup jobs retain their keys: re-creating those could repeat a send.

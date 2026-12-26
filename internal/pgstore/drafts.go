@@ -19,6 +19,7 @@ import (
 	"cpbot/internal/teacherprofile"
 	"cpbot/internal/telegram"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 var ScoreFields = [...]string{"人照", "颜值", "身材", "服务", "态度", "环境"}
@@ -127,7 +128,9 @@ func GetDraft(ctx context.Context, db interface {
 	return d, decoder.Decode(&d.Data)
 }
 
-func SaveDraft(ctx context.Context, db *pgx.Conn, cid, uid int64, d Draft) (Draft, error) {
+func SaveDraft(ctx context.Context, db interface {
+	Exec(context.Context, string, ...any) (pgconn.CommandTag, error)
+}, cid, uid int64, d Draft) (Draft, error) {
 	var err error
 	if d.Token == "" {
 		d.Token, err = NewToken(16)

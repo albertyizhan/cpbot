@@ -28,7 +28,10 @@ var photoPublications string
 //go:embed cleanup_jobs.sql
 var cleanupJobs string
 
-// Upgrade adds delivery and cleanup metadata. The original column contract remains usable.
+//go:embed performance.sql
+var performance string
+
+// Upgrade adds delivery and cleanup metadata and indexes to schema 1.
 // Call under the same database owner lock used by the running bot.
 func Upgrade(ctx context.Context, db *pgx.Conn) error {
 	return pgx.BeginFunc(ctx, db, func(tx pgx.Tx) error {
@@ -55,7 +58,10 @@ func Upgrade(ctx context.Context, db *pgx.Conn) error {
 		if err != nil {
 			return err
 		}
-		_, err = tx.Exec(ctx, `ALTER TABLE cpbot.posts ADD COLUMN IF NOT EXISTS profile_album jsonb`)
+		if _, err = tx.Exec(ctx, `ALTER TABLE cpbot.posts ADD COLUMN IF NOT EXISTS profile_album jsonb`); err != nil {
+			return err
+		}
+		_, err = tx.Exec(ctx, performance)
 		return err
 	})
 }
@@ -143,6 +149,9 @@ func MigrateSQLite(ctx context.Context, dsn, source string, checkOnly bool) (Mig
 		return report, err
 	}
 	if _, err := tx.Exec(ctx, cleanupJobs); err != nil {
+		return report, err
+	}
+	if _, err := tx.Exec(ctx, performance); err != nil {
 		return report, err
 	}
 	report.ReferencedProofs = footer.ReferencedProofs

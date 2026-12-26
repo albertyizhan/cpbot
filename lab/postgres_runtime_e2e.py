@@ -8,6 +8,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import select
 import signal
 import subprocess
 from threading import Condition, Thread, Event
@@ -299,6 +300,11 @@ def exercise_runtime(base, source, sql, dsn, image, membership_dsn):
             picker = panel_for(start, '选择集群')
             start, _ = click(picker, '1')
             teachers = panel_for(start, '选择老师')
+            for term, expected in (('师1', True), ('1师', False), ('师师', False), ('%', False),
+                                   ('@teacher_s', False), ('@TEACHER_SAVED', True), ('全部', True)):
+                teachers = panel_for(private(term), '选择老师')
+                buttons = teachers['params']['reply_markup']['inline_keyboard']
+                assert any(b['text'] == '老师1 · #1' for row in buttons for b in row) == expected, term
             start, _ = click(teachers, '老师1 · #1')
             listing = panel_for(start, '老师1 · 车评')
             assert f"#{2} · 2026-11-25" in listing['params']['text']
@@ -631,6 +637,7 @@ def exercise_runtime(base, source, sql, dsn, image, membership_dsn):
             docs = [bytes.fromhex(e['params']['document']) for e in events[start:] if e['method'] == 'sendDocument']
             assert len(docs) == 2
             exported = json.loads(docs[0])
+            assert all('review_date' not in row for row in exported['tables']['jobs'])
             assert sum(row.get('photo', False) for row in exported['tables']['publications']) == 2
             assert [row['review'] for row in exported['tables']['publications'] if row.get('missing')] == [2]
             assert exported['admin_policy'] == expected_policy
@@ -708,6 +715,8 @@ def exercise_runtime(base, source, sql, dsn, image, membership_dsn):
             assert sql('runtime', 'SELECT review FROM cpbot.publications WHERE cluster_id=1 AND missing') == '2'
             assert sql('runtime', f'SELECT history_from FROM cpbot.posts WHERE cluster_id=1 AND teacher={tid_b}') == '1'
             assert sql('runtime', "SELECT count(*) FROM cpbot.jobs WHERE cluster_id=1 AND kind='withdraw' AND state='pending'") == '2'
+            assert sql('runtime', "SELECT count(*) FROM cpbot.jobs j JOIN cpbot.reviews r ON (j.cluster_id,j.review)=(r.cluster_id,r.id) "
+                       "WHERE j.state='pending' AND j.review_date IS DISTINCT FROM (r.data->>'时间')") == '0'
             recovery_files = list((Path(source).parent/'recovery').glob('before-import-*.json'))
             assert len(recovery_files) == 1 and recovery_files[0].stat().st_size > 15 << 20
             with zipfile.ZipFile(recovery_files[0].with_suffix('.zip')) as local_images:
@@ -901,6 +910,42 @@ def exercise_runtime(base, source, sql, dsn, image, membership_dsn):
             single_cmd = [str(base / 'cpbot'), 'run-lab', '--source', str(base / 'single.sqlite3'), '--api', cmd[-1]]
             process = subprocess.Popen(single_cmd, env={**env, 'DATABASE_URL': membership_dsn}, stdout=log, stderr=subprocess.STDOUT)
             panel_for(private('/start c1_review_1', 555), '单集群老师', 555)
+            # Hold one real UPSERT open. A different draft must be committed and
+            # checkpointed while the first user's next command is still queued.
+            psql = Path(os.environ.get('CPBOT_PG_BIN', '')) / 'psql'
+            with subprocess.Popen([psql, '-XqAt', '-v', 'ON_ERROR_STOP=1', '-d', membership_dsn],
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as locker:
+                print("BEGIN; SELECT 'locked' FROM cpbot.drafts WHERE user_id=555 FOR UPDATE;", file=locker.stdin, flush=True)
+                assert select.select([locker.stdout], [], [], 5)[0], 'draft row lock timed out'
+                assert locker.stdout.readline().strip() == 'locked'
+                blocked_id = update_id
+                slow = private('/start c1_review_1', 555)
+                deadline = time.monotonic() + 6
+                while sql('membership', "SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() "
+                          "AND wait_event_type='Lock' AND query LIKE 'INSERT INTO cpbot.drafts%'") != '1':
+                    assert time.monotonic() < deadline, 'draft did not reach row lock'
+                    time.sleep(.05)
+                private('/cancel', 555)
+                fast_id = update_id
+                began = time.monotonic()
+                fast = private('/start c1_review_1', 2)
+                panel_for(fast, '单集群老师', 2)
+                elapsed = time.monotonic() - began
+                deadline = time.monotonic() + 5
+                while fast_id not in json.loads(sql('membership', "SELECT value FROM cpbot.settings WHERE key='poll_completed'")):
+                    assert time.monotonic() < deadline
+                    time.sleep(.05)
+                assert int(sql('membership', "SELECT value FROM cpbot.settings WHERE key='offset'")) == blocked_id
+                assert sql('membership', 'SELECT count(*) FROM cpbot.drafts WHERE user_id=2') == '1'
+                assert not any(e['method'] == 'sendMessage' and e['params'].get('chat_id') == 555 for e in events[slow:])
+                locker.communicate('ROLLBACK;\n', timeout=5)
+                assert locker.returncode == 0
+            panel_for(slow, '车评主菜单', 555)
+            responses = [e['params']['text'] for e in events[slow:] if e['method'] == 'sendMessage' and e['params'].get('chat_id') == 555]
+            assert len(responses) == 2 and '单集群老师' in responses[0] and '车评主菜单' in responses[1]
+            wait_for(lambda e: e['method'] == 'getUpdates' and e['params']['offset'] == update_id, slow)
+            (base/'concurrency.json').write_text(json.dumps({'blocked_id': blocked_id, 'other_completed_id': fast_id,
+                'other_response_seconds': elapsed, 'resumed_offset': update_id}, indent=2))
             home = panel_for(private('/start'), '车评主菜单')
             super_panel = panel_for(click(home, '👑 Superadmin 后台')[0], 'Superadmin 后台')
             warning = panel_for(click(super_panel, '＋ 新建集群')[0], '立即结束原集群的公开访问')
@@ -920,7 +965,24 @@ def exercise_runtime(base, source, sql, dsn, image, membership_dsn):
             assert '当前没有有效来源' not in sources['params']['text']
             panel_for(click(sources, '✅ 直发')[0], '当前没有有效来源')
             panel_for(private('/start c1_review_1', 2), '请先加入', 2)
+
+            # Bind an additional thread while sends are paused. Only that
+            # binding should receive the live teachers and their accepted reviews.
+            sql('membership', """INSERT INTO cpbot.settings VALUES(1,'publishing_paused','1');
+                INSERT INTO cpbot.teachers(cluster_id,name,deleted_at) VALUES (1,'乙',NULL),(1,'已删除',extract(epoch FROM now()));
+                INSERT INTO cpbot.reviews(cluster_id,author,identity,teacher,data,anonymous,status,created,submission)
+                    SELECT 1,2,'{}',i,'{"时间":"2026-11-25"}',1,CASE WHEN i=1 THEN 'withdrawn' ELSE 'accepted' END,1,'bind-'||i
+                    FROM generate_series(1,3) i;""")
+            admin = panel_for(private('/admin'), '管理后台')
+            bindings = panel_for(click(admin, '📣 频道 / 群绑定')[0], '频道 / 群绑定')
+            panel_for(click(bindings, '添加老师专帖')[0], '发送目标群或频道')
+            panel_for(private('-1000002'), '绑定已保存')
+            assert sql('membership', 'SELECT binding,teacher FROM cpbot.posts ORDER BY teacher') == '2|1\n2|2'
+            assert sql('membership', 'SELECT binding,kind,teacher,review_date FROM cpbot.jobs ORDER BY kind,teacher') == (
+                '2|comment|2|2026-11-25\n2|post|1|\n2|post|2|')
             return ['running_go_bot_with_persisted_offset', 'member_denied_for_deep_link', 'legacy_review_link',
+                    'draft_row_lock_parallel_save_and_ordered_checkpoint', 'literal_teacher_search_and_exact_username',
+                    'new_thread_seeds_only_active_teachers_and_accepted_reviews',
                     'published_review_button_accepts_enabled_channel_members_and_superadmin',
                     'teacher_rename_duplicate_and_caption_rejected', 'stale_admin_cannot_restore_removed_photos',
                     'withdrawal_supersedes_blocked_send', 'teacher_deletion_includes_retired_text_post',

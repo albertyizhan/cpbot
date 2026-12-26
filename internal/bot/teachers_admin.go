@@ -133,7 +133,7 @@ func (b *Bot) teacherAdminInput(ctx context.Context, uid int64, state panel, tex
 		state.teacher = &entry
 		// Keep each received photo even if Telegram fails to refresh the count.
 		state.until = time.Now().Add(10 * time.Minute)
-		b.panels[uid] = state
+		b.setPanel(uid, state)
 		return true, b.teacherPhotos(ctx, uid, state, true)
 	case "admin.trashdays":
 		days, err := strconv.Atoi(text)
@@ -401,7 +401,7 @@ func (b *Bot) trashTeacher(ctx context.Context, uid, cid, id int64) error {
 
 func (b *Bot) purgeTeacher(ctx context.Context, uid, cid, id int64) error {
 	var staged []string
-	err := pgx.BeginFunc(ctx, b.db, func(tx pgx.Tx) error {
+	err := pgx.BeginFunc(ctx, b.owner, func(tx pgx.Tx) error {
 		var trash, pending bool
 		err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM cpbot.teachers WHERE (cluster_id,id)=($1,$2) AND deleted_at IS NOT NULL),
 			EXISTS(SELECT 1 FROM cpbot.jobs WHERE (cluster_id,teacher)=($1,$2) AND (kind IN('redact','redactproof','redactpost','gallery','withdraw','withdrawproof') OR state IN ('sending','uncertain')) AND state NOT IN('done','superseded'))`, cid, id).Scan(&trash, &pending)
@@ -457,7 +457,7 @@ func (b *Bot) purgeTeacher(ctx context.Context, uid, cid, id int64) error {
 	if err != nil {
 		// A lost connection can leave the outcome of COMMIT unknown. Let
 		// startup check the committed references in that case.
-		if b.db.IsClosed() {
+		if b.owner.IsClosed() {
 			return err
 		}
 		var failed error

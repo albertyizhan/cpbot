@@ -89,11 +89,24 @@ func (s *server) teachers(w http.ResponseWriter, r *http.Request, ids []int64) e
 		problem(w, http.StatusBadRequest, "请输入 1–80 个字的老师姓名或用户名。")
 		return nil
 	}
-	rows, err := s.db.Query(r.Context(), teacherSelect+`
-		WHERE t.cluster_id=ANY($1) AND t.deleted_at IS NULL AND `+clusterEnabled+`
-		AND ((NOT $3::boolean AND strpos(lower(t.name),lower($2))>0)
-		OR strpos(lower((`+teacherprofile.Username+`) COLLATE "C"),lower($2 COLLATE "C"))=1)
-		ORDER BY (lower(t.name)=lower($2)) DESC,t.name,t.cluster_id,t.id LIMIT 24`, ids, nameQuery, prefix)
+	// Take one ordered page per index. Include exact names separately since
+	// they outrank all other hits, including in a username-only search.
+	const allowed = `t.cluster_id=ANY(ARRAY(SELECT id FROM enabled))`
+	const byName = ` ORDER BY t.name,t.cluster_id,t.id LIMIT 24`
+	const startsWith = ` ^@ lower($2 COLLATE "C")`
+	const handleFilter = startsWith + ` AND ` + allowed + byName
+	rows, err := s.db.Query(r.Context(), `WITH enabled AS (
+		SELECT c.id FROM cpbot.clusters c WHERE c.id=ANY($1) AND `+clusterEnabled+`
+	), hits AS (
+		SELECT t.cluster_id,t.id,t.name FROM cpbot.teachers t`+teacherprofile.JoinPeople+`
+		WHERE `+allowed+` AND t.deleted_at IS NULL AND lower(t.name)=lower($2)
+		AND (NOT $3::boolean OR lower((`+teacherprofile.Username+`) COLLATE "C")`+startsWith+`)
+		UNION
+		(SELECT t.cluster_id,t.id,t.name FROM cpbot.teachers t WHERE `+allowed+` AND `+teacherprofile.NameMatch+byName+`)
+		UNION (`+teacherprofile.SavedUsername+handleFilter+`)
+		UNION (`+teacherprofile.ObservedUsername+handleFilter+`)
+	) `+teacherSelect+` JOIN hits h ON (h.cluster_id,h.id)=(t.cluster_id,t.id)
+	ORDER BY (lower(t.name)=lower($2)) DESC,t.name,t.cluster_id,t.id LIMIT 24`, ids, nameQuery, prefix)
 	if err != nil {
 		return err
 	}
@@ -195,16 +208,24 @@ func (s *server) reviews(ctx context.Context, profile *teacher, ids []int64, cur
 			args = append(args, cursor.Date, cursor.ID)
 		}
 	}
-	rows, err := s.db.Query(ctx, `SELECT r.cluster_id,r.id,r.teacher,t.name,c.name,`+reviewDate+`,
+	// Each eligible cluster can contribute at most one page. Merge these
+	// ordered slices before looking up publication locations and proof copies.
+	rows, err := s.db.Query(ctx, `SELECT r.cluster_id,r.id,r.teacher,r.teacher_name,r.cluster_name,`+reviewDate+`,
 		CASE WHEN pub.chat_id IS NULL THEN '' ELSE coalesce(r.data->>'过程','') END,
 		CASE WHEN pub.chat_id IS NULL THEN '' ELSE coalesce(r.data->>'综合','') END,
 		CASE WHEN pub.chat_id::text ~ '^-100[1-9][0-9]*$' AND pub.message>0
 			THEN 'https://t.me/c/'||substr(pub.chat_id::text,5)||'/'||pub.message END,`+publishedProof+`,r.created
-		FROM cpbot.reviews r
-		JOIN cpbot.teachers t ON (t.cluster_id,t.id)=(r.cluster_id,r.teacher)
-		JOIN cpbot.clusters c ON c.id=r.cluster_id `+pgstore.BestPublication+`
-		WHERE r.cluster_id=ANY($1) AND `+visibleReview+filter+`
-		ORDER BY `+order+` LIMIT $2`, args...)
+		FROM (
+			SELECT r.*,c.name AS cluster_name FROM cpbot.clusters c
+			CROSS JOIN LATERAL (
+				SELECT r.cluster_id,r.id,r.teacher,r.data,r.created,t.name AS teacher_name
+				FROM cpbot.reviews r JOIN cpbot.teachers t ON (t.cluster_id,t.id)=(r.cluster_id,r.teacher)
+				WHERE r.cluster_id=c.id AND r.status='accepted' AND t.deleted_at IS NULL`+filter+`
+				ORDER BY `+order+` LIMIT $2
+			) r
+			WHERE c.id=ANY($1) AND `+clusterEnabled+`
+			ORDER BY `+order+` LIMIT $2
+		) r `+pgstore.BestPublication+` ORDER BY `+order, args...)
 	page := reviewPage{Items: make([]review, 0, pageSize), Teacher: profile}
 	if err != nil {
 		return page, err

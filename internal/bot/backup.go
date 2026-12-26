@@ -86,6 +86,7 @@ func (b *Bot) buildBackup(ctx context.Context, cid int64, includeAdmins, forTele
 				case "people":
 					row["note"] = rawJSON("")
 				case "jobs":
+					delete(row, "review_date")
 					if string(row["attempt_photo"]) != "true" {
 						delete(row, "attempt_photo")
 					}
@@ -371,6 +372,8 @@ func prepareRecord(table string, row backupRecord, cid int64, definitions map[st
 		}
 	}
 	if table == "jobs" {
+		// Derived from the restored review by the queue trigger.
+		result["review_date"] = rawJSON(nil)
 		if result["target_message"] == nil {
 			result["target_message"] = rawJSON(nil)
 		}

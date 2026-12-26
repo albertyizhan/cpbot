@@ -29,6 +29,7 @@ INSERT INTO cpbot.bindings(id,cluster_id,mode,chat_id,title) VALUES
     (1,1,'feed',-100123,'车评发布'),(2,2,'feed',-100234,'私密发布'),(3,1,'feed',-100124,'转载');
 INSERT INTO cpbot.teachers(id,cluster_id,name,username,deleted_at) VALUES
     (1,1,'林老师','lin_review',NULL),(2,1,'陈老师','chen_review',NULL),
+    (4,1,'百分%下划线_测试','wild_test',NULL),
     (1,2,'林老师','private_lin',NULL),(3,1,'离开老师','gone',5);
 INSERT INTO cpbot.reviews(id,cluster_id,teacher,author,identity,data,anonymous,status,created,submission) VALUES
     (1,1,1,10,'{}','{"时间":"2026-11-24 23:59","综合":8.8,"过程":"提前约好了时间。当天确认很顺利，沟通清楚，环境整洁。整体体验和事先说的一致。"}',1,'accepted',100,'a'),
@@ -174,6 +175,17 @@ def main():
         for word in ('林', '@lin_re'):
             teachers = get('/api/teachers?' + urlencode({'q': word}), signed)['items']
             assert [(item['clusterId'], item['id']) for item in teachers] == [('1','1')], teachers
+        for word in ('%', '线_', '@WILD_', '百分'):
+            teachers = get('/api/teachers?' + urlencode({'q': word}), signed)['items']
+            assert [(item['clusterId'], item['id']) for item in teachers] == [('1','4')], teachers
+        for word in ('分百', '百百', '百测', '@wild%'):
+            assert not get('/api/teachers?' + urlencode({'q': word}), signed)['items']
+        sql("UPDATE cpbot.teachers SET user_id=id WHERE cluster_id=1; "
+            "INSERT INTO cpbot.people(cluster_id,user_id,username) VALUES(1,1,'live_lin'),(1,5,'chen_review');")
+        assert not get('/api/teachers?q=lin_review', signed)['items']
+        assert not get('/api/teachers?q=chen_review', signed)['items']
+        assert get('/api/teachers?q=@live_l', signed)['items'][0]['username'] == 'live_lin'
+        checks['literal_name_and_effective_username'] = 'passed'
         assert not get('/api/teachers?q=gone', signed)['items']
         teacher = '/api/teachers/1/1'
         assert [item['id'] for item in get(teacher, signed)['items'][:4]] == ['3','1','5','2']
@@ -199,13 +211,26 @@ def main():
         sql('INSERT INTO cpbot.cluster_authorizations VALUES (2);')
         get('/api/reviews/2/1/proof', signed, code=404)
         assert get('/api/reviews/2/1/proof', init_data(uid=44)) == private_image
+        sql("INSERT INTO cpbot.reviews SELECT 2,id,author,identity,teacher,data,anonymous,status,manual,created,expires,submission,version "
+            "FROM cpbot.reviews WHERE cluster_id=1 AND id BETWEEN 10 AND 30;")
+        combined, cursor = [], ''
+        for _ in range(3):
+            page = get('/api/feed?' + urlencode({'cursor': cursor}), init_data(uid=44))
+            combined.extend((r['clusterId'], int(r['id'])) for r in page['items'])
+            cursor = page.get('next', '')
+        assert not cursor and len(combined) == 48
+        assert combined[6:] == [(cid, i) for cid in ('2','1') for i in range(30,9,-1)]
+        checks['cross_cluster_equal_timestamp_and_overlapping_ids'] = 'passed'
         sql('DELETE FROM cpbot.cluster_authorizations WHERE cluster_id=2;')
         get('/api/reviews/2/1/proof', init_data(uid=44), code=404)
         checks['local_proofs_inline_and_legacy_without_telegram'] = 'passed'
         checks['proof_auth_cluster_withdrawal_and_missing_file'] = 'passed'
         # Apply the schema-1 upgrade while the reader is live. A format change
         # preserves access to a real published body and proof, not all old copies.
-        sql((schema / 'cleanup_jobs.sql').read_text() + """
+        sql((schema / 'cleanup_jobs.sql').read_text() + (schema / 'performance.sql').read_text() + """
+            INSERT INTO cpbot.teachers(cluster_id,id,name,username)
+                SELECT 1,i,'A'||i||'MatchKey','matchkey_'||i FROM generate_series(100,130) i;
+            INSERT INTO cpbot.teachers(cluster_id,id,name) VALUES (1,131,'MatchKey');
             INSERT INTO cpbot.chat_ownership VALUES(-100345,1),(-100346,1);
             INSERT INTO cpbot.bindings(id,cluster_id,mode,chat_id,discussion,title)
                 VALUES(4,1,'thread',-100345,-100346,'专帖');
@@ -214,6 +239,11 @@ def main():
             INSERT INTO cpbot.publications(cluster_id,binding,review,generation,message,chat_id,photo)
                 VALUES(1,4,5,1,876,-100346,true);
         """)
+        assert [t['id'] for t in get('/api/teachers?q=matchkey', signed)['items']] == ['131'] + [str(i) for i in range(100,123)]
+        assert [t['id'] for t in get('/api/teachers?q=@matchkey', signed)['items']] == [str(i) for i in range(100,124)]
+        sql("UPDATE cpbot.teachers SET username='matchkey_exact' WHERE (cluster_id,id)=(1,131);")
+        assert [t['id'] for t in get('/api/teachers?q=@matchkey', signed)['items']] == ['131'] + [str(i) for i in range(100,123)]
+        checks['exact_name_outside_first_page_and_duplicate_username_hits'] = 'passed'
         retained = next(i for i in get(teacher, signed)['items'] if i['id'] == '5')
         assert retained['link'].endswith('/346/876') and retained['text'] == '发布暂缓的内容' and retained['hasProof']
         assert get('/api/reviews/1/5/proof', signed) == image
