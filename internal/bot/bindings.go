@@ -102,6 +102,10 @@ func (b *Bot) bindingPanel(ctx context.Context, uid int64, state panel, bid int6
 	if item.Mode == "thread" {
 		rows = append(rows, []choice{{"登记讨论根消息", fmt.Sprintf("admin.root:%d", bid)}})
 	}
+	if item.Active && (item.Mode == "thread" || item.Mode == "feed") {
+		text += "\n\n如需让此频道的成员写车评，请在「成员资格来源」勾选此频道。"
+		rows = append(rows, []choice{{"成员资格来源", "admin.sources:0"}})
+	}
 	rows = append(rows, []choice{{"解除绑定", fmt.Sprintf("admin.unbind:%d", bid)}, {"返回绑定列表", "admin.bindings:0"}})
 	state.input = ""
 	return b.show(ctx, uid, state, text, rows)

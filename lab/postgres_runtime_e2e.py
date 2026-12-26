@@ -127,7 +127,7 @@ def exercise_runtime(base, source, sql, dsn, image, membership_dsn):
                               'can_promote_members': params['user_id'] == 712}
                 elif method == 'getChatMember':
                     result = {'status': 'administrator' if params['user_id'] == 99 or (params['user_id'] == 777 and params['chat_id'] == -1005001)
-                              else 'member' if (params['chat_id'], params['user_id']) in ((-1000101, 2), (-1003001, 8677037631)) else 'left',
+                              else 'member' if (params['chat_id'], params['user_id']) in ((-1000101, 2), (-1004001, 556), (-1003001, 8677037631)) else 'left',
                               'can_post_messages': True, 'can_edit_messages': True}
                 elif method == 'getFile':
                     key = params['file_id']
@@ -191,7 +191,7 @@ def exercise_runtime(base, source, sql, dsn, image, membership_dsn):
     thread = Thread(target=local.serve_forever, daemon=True)
     thread.start()
     mini_url = 'https://reviews.example.invalid/'
-    env = {**os.environ, 'DATABASE_URL': dsn, 'SUPERADMIN_IDS': '1', 'CPBOT_MINI_APP_URL': mini_url}
+    env = {**os.environ, 'DATABASE_URL': dsn, 'SUPERADMIN_IDS': '1,557', 'CPBOT_MINI_APP_URL': mini_url}
     cmd = [str(base / 'cpbot'), 'run-lab', '--source', str(source), '--api', f'http://127.0.0.1:{local.server_port}']
     with (base / 'bot-runtime.log').open('w', encoding='utf-8') as log:
         process = subprocess.Popen(cmd, env=env, stdout=log, stderr=subprocess.STDOUT)
@@ -266,6 +266,19 @@ def exercise_runtime(base, source, sql, dsn, image, membership_dsn):
                 }]]
             assert public['params']['reply_parameters']['message_id'] == 30
             assert 'reply_parameters' not in feed['params']
+            review_command = '/start ' + feed['params']['reply_markup']['inline_keyboard'][0][0]['url'].split('start=')[1]
+            panel_for(private(review_command, user=556), '请联系集群管理员确认该频道', user=556)
+            panel_for(private(review_command, user=557), '已填写 1/9 项', user=557)
+            selector = panel_for(private('/admin'), '选择要管理的集群')
+            admin = panel_for(click(selector, '1')[0], '管理后台')
+            bindings = panel_for(click(admin, '📣 频道 / 群绑定')[0], '频道 / 群绑定')
+            binding = panel_for(click(bindings, '车评直发 · 验收直发')[0], '请在「成员资格来源」勾选此频道')
+            sources = panel_for(click(binding, '成员资格来源')[0], '已启用成员核验')
+            sources = panel_for(click(sources, '◻️ 验收直发')[0], '已启用成员核验')
+            panel_for(private(review_command, user=556), '已填写 1/9 项', user=556)
+            panel_for(private(review_command, user=555), '请先加入', user=555)
+            panel_for(click(sources, '✅ 验收直发')[0], '已启用成员核验')
+            panel_for(private(review_command, user=556), '请先加入', user=556)
             wait_for(lambda e: e['method'] == 'getUpdates' and e['params']['offset'] == update_id, start=0)
             assert sql('runtime', "SELECT author,status,data->>'综合' FROM cpbot.reviews WHERE (cluster_id,id)=(1,2)") == '1|accepted|6.5'
             assert sql('runtime', 'SELECT count(*) FROM cpbot.reviews') == '3'
@@ -908,6 +921,7 @@ def exercise_runtime(base, source, sql, dsn, image, membership_dsn):
             panel_for(click(sources, '✅ 直发')[0], '当前没有有效来源')
             panel_for(private('/start c1_review_1', 2), '请先加入', 2)
             return ['running_go_bot_with_persisted_offset', 'member_denied_for_deep_link', 'legacy_review_link',
+                    'published_review_button_accepts_enabled_channel_members_and_superadmin',
                     'teacher_rename_duplicate_and_caption_rejected', 'stale_admin_cannot_restore_removed_photos',
                     'withdrawal_supersedes_blocked_send', 'teacher_deletion_includes_retired_text_post',
                     'second_proof_move_failure_restores_files_and_export', 'restart_reconciles_interrupted_proof_purges',

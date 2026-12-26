@@ -218,7 +218,7 @@ func (b LookupAccess) requireMember(ctx context.Context, cid, uid int64) error {
 	if unknown {
 		return pgstore.UserError("暂时无法确认成员身份，请稍后重试。")
 	}
-	return pgstore.UserError("请先加入该集群指定的群或频道。")
+	return pgstore.UserError("请先加入该集群指定的群或频道。如果你已加入，请联系集群管理员确认该频道已在「成员资格来源」启用。")
 }
 
 func memberDenied(err error) bool {

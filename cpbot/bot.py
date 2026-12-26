@@ -1442,7 +1442,7 @@ class ClusterBot:
         if result is None:
             raise ValueError('暂时无法确认成员身份，请稍后重试。')
         if result is False:
-            raise ValueError('请先加入该集群指定的群或频道。')
+            raise ValueError('请先加入该集群指定的群或频道。如果你已加入，请联系集群管理员确认该频道已在「成员资格来源」启用。')
 
     def member_menu(self, source, user, operation, page=0, message=None):
         uid = user['id']
